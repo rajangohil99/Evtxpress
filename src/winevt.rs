@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, GetLastError, LocalFree,
 };
@@ -11,6 +11,7 @@ use windows_sys::Win32::Security::LookupAccountSidW;
 use windows_sys::Win32::System::EventLog::*;
 
 pub const ACCESS_DENIED: u32 = 5;
+pub const SERVER_UNAVAILABLE: u32 = 1722;
 /// EvtNext returns this when a batch of large events does not fit its internal buffer.
 pub const BATCH_TOO_LARGE: u32 = 1734;
 
@@ -66,14 +67,56 @@ pub fn error_text(code: u32) -> String {
     std::io::Error::from_raw_os_error(code as i32).to_string()
 }
 
+/// A signed-in connection to another computer's event logs.
+pub struct Server {
+    pub name: String,
+    session: Handle,
+    cache: Cache,
+}
+
+impl Server {
+    /// `user` is `DOMAIN\user`, `user@domain` or a local account of the server. Empty means the
+    /// account that runs this program. Windows connects on first use, so wrong details show
+    /// up as errors of later calls.
+    pub fn connect(name: &str, user: &str, password: &str) -> Result<Self> {
+        let (domain, account) = user.split_once('\\').unwrap_or(("", user));
+        let domain = if domain == "." { "" } else { domain };
+        let [mut server, mut account_w, mut domain_w, mut password_w] =
+            [name, account, domain, password].map(wide);
+        let ptr = |text: &str, buf: &mut Vec<u16>| {
+            if text.is_empty() { null_mut() } else { buf.as_mut_ptr() }
+        };
+        let login = EVT_RPC_LOGIN {
+            Server: server.as_mut_ptr(),
+            User: ptr(account, &mut account_w),
+            Domain: ptr(domain, &mut domain_w),
+            Password: ptr(account, &mut password_w),
+            Flags: EvtRpcLoginAuthNegotiate,
+        };
+        let login = (&raw const login).cast();
+        let session = handle(unsafe { EvtOpenSession(EvtRpcLogin, login, 0, 0) })?;
+        Ok(Self { name: name.to_owned(), session, cache: Cache::default() })
+    }
+}
+
+/// The session handle of a server, or 0 for this computer.
+fn session(server: Option<&Server>) -> EVT_HANDLE {
+    server.map_or(0, |s| s.session.0)
+}
+
 /// Opens a query over a live channel or an .evtx file, newest event first.
-pub fn query(path: &str, xpath: Option<&str>, is_file: bool) -> Result<Handle> {
+pub fn query(
+    server: Option<&Server>,
+    path: &str,
+    xpath: Option<&str>,
+    is_file: bool,
+) -> Result<Handle> {
     let path = wide(path);
     let xpath = xpath.map(wide);
     let source = if is_file { EvtQueryFilePath } else { EvtQueryChannelPath };
     handle(unsafe {
         EvtQuery(
-            0,
+            session(server),
             path.as_ptr(),
             xpath.as_ref().map_or(null(), |x| x.as_ptr()),
             source | EvtQueryReverseDirection,
@@ -85,7 +128,7 @@ pub fn query(path: &str, xpath: Option<&str>, is_file: bool) -> Result<Handle> {
 pub fn next(query: &Handle, batch: usize) -> Result<Vec<Handle>> {
     let mut raw = vec![0isize; batch];
     let mut got = 0;
-    let ok = unsafe { EvtNext(query.0, batch as u32, raw.as_mut_ptr(), 5000, 0, &mut got) };
+    let ok = unsafe { EvtNext(query.0, batch as u32, raw.as_mut_ptr(), 30_000, 0, &mut got) };
     match check(ok) {
         Ok(()) => Ok(raw[..got as usize].iter().map(|&h| Handle(h)).collect()),
         Err(ERROR_NO_MORE_ITEMS) => Ok(Vec::new()),
@@ -108,19 +151,17 @@ pub fn render_xml(event: &Handle) -> Result<String> {
     })
 }
 
-pub fn channels() -> Vec<String> {
-    let Ok(list) = handle(unsafe { EvtOpenChannelEnum(0, 0) }) else {
-        return Vec::new();
-    };
-    std::iter::from_fn(|| {
+pub fn channels(server: Option<&Server>) -> Result<Vec<String>> {
+    let list = handle(unsafe { EvtOpenChannelEnum(session(server), 0) })?;
+    let names = std::iter::from_fn(|| {
         read_wide(|size, buf, used| unsafe { EvtNextChannelPath(list.0, size, buf, used) }).ok()
-    })
-    .collect()
+    });
+    Ok(names.collect())
 }
 
-pub fn record_count(channel: &str) -> Result<u64> {
+pub fn record_count(server: Option<&Server>, channel: &str) -> Result<u64> {
     let path = wide(channel);
-    let log = handle(unsafe { EvtOpenLog(0, path.as_ptr(), EvtOpenChannelPath) })?;
+    let log = handle(unsafe { EvtOpenLog(session(server), path.as_ptr(), EvtOpenChannelPath) })?;
     let mut value = EVT_VARIANT::default();
     let mut used = 0;
     let size = size_of::<EVT_VARIANT>() as u32;
@@ -131,98 +172,134 @@ pub fn record_count(channel: &str) -> Result<u64> {
 /// A provider's metadata plus the message IDs of its manifest events.
 struct Provider {
     meta: Handle,
-    message_ids: HashMap<(u32, u32), u32>,
+    /// Filled on first use. Over the network this takes seconds for a large provider.
+    message_ids: OnceLock<HashMap<(u32, u32), u32>>,
 }
 
 impl Provider {
-    fn open(name: &str) -> Option<Self> {
-        let wname = wide(name);
-        let meta =
-            handle(unsafe { EvtOpenPublisherMetadata(0, wname.as_ptr(), null(), 0, 0) }).ok()?;
-        let mut message_ids = HashMap::new();
-        if let Ok(events) = handle(unsafe { EvtOpenEventMetadataEnum(meta.0, 0) }) {
-            while let Ok(event) = handle(unsafe { EvtNextEventMetadata(events.0, 0) }) {
-                let get = |property| {
-                    let mut value = EVT_VARIANT::default();
-                    let mut used = 0;
-                    let size = size_of::<EVT_VARIANT>() as u32;
-                    check(unsafe {
-                        EvtGetEventMetadataProperty(
-                            event.0, property, 0, size, &mut value, &mut used,
-                        )
-                    })
-                    .ok()
-                    .map(|()| unsafe { value.Anonymous.UInt32Val })
-                };
-                if let (Some(id), Some(version), Some(message)) = (
-                    get(EventMetadataEventID),
-                    get(EventMetadataEventVersion),
-                    get(EventMetadataEventMessageID),
-                ) && message != u32::MAX
-                {
-                    message_ids.insert((id, version), message);
-                }
-            }
-        }
-        Some(Self { meta, message_ids })
+    fn open(server: Option<&Server>, name: &str) -> Option<Self> {
+        let name = wide(name);
+        let meta = unsafe {
+            EvtOpenPublisherMetadata(session(server), name.as_ptr(), null(), 0, 0)
+        };
+        Some(Self { meta: handle(meta).ok()?, message_ids: OnceLock::new() })
     }
 
-    /// The raw template, with `%1` style placeholders.
-    fn template(&self, id: u32, version: u32, qualifiers: u32) -> Option<String> {
-        // Classic providers have no manifest. Their message ID is the full 32-bit event ID.
-        let message = match self.message_ids.get(&(id, version)) {
-            Some(&m) => m,
-            None => qualifiers << 16 | id,
+    fn read_message_ids(&self) -> HashMap<(u32, u32), u32> {
+        let mut message_ids = HashMap::new();
+        let Ok(events) = handle(unsafe { EvtOpenEventMetadataEnum(self.meta.0, 0) }) else {
+            return message_ids;
         };
+        while let Ok(event) = handle(unsafe { EvtNextEventMetadata(events.0, 0) }) {
+            let get = |property| {
+                let mut value = EVT_VARIANT::default();
+                let mut used = 0;
+                let size = size_of::<EVT_VARIANT>() as u32;
+                check(unsafe {
+                    EvtGetEventMetadataProperty(event.0, property, 0, size, &mut value, &mut used)
+                })
+                .ok()
+                .map(|()| unsafe { value.Anonymous.UInt32Val })
+            };
+            if let (Some(id), Some(version), Some(message)) = (
+                get(EventMetadataEventID),
+                get(EventMetadataEventVersion),
+                get(EventMetadataEventMessageID),
+            ) && message != u32::MAX
+            {
+                message_ids.insert((id, version), message);
+            }
+        }
+        message_ids
+    }
+
+    fn message(&self, message_id: u32) -> Option<String> {
         read_wide(|size, buf, used| unsafe {
             EvtFormatMessage(
-                self.meta.0, 0, message, 0, null(), EvtFormatMessageId, size, buf, used,
+                self.meta.0, 0, message_id, 0, null(), EvtFormatMessageId, size, buf, used,
             )
         })
         .ok()
     }
-}
 
-static PROVIDERS: Mutex<Option<HashMap<String, Option<Arc<Provider>>>>> = Mutex::new(None);
-
-fn provider(name: &str) -> Option<Arc<Provider>> {
-    let mut lock = PROVIDERS.lock().unwrap();
-    let cache = lock.get_or_insert_default();
-    if let Some(p) = cache.get(name) {
-        return p.clone();
+    /// The raw template, with `%1` style placeholders.
+    fn template(&self, remote: bool, id: u32, version: u32, qualifiers: u32) -> Option<String> {
+        // Classic events have no manifest. Their message ID is the full 32-bit event ID.
+        let classic = qualifiers << 16 | id;
+        if remote && qualifiers != 0 && let Some(text) = self.message(classic) {
+            return Some(text); // spares reading the manifest over the network
+        }
+        let ids = self.message_ids.get_or_init(|| self.read_message_ids());
+        self.message(ids.get(&(id, version)).copied().unwrap_or(classic))
     }
-    let p = Provider::open(name).map(Arc::new);
-    cache.insert(name.to_owned(), p.clone());
-    p
+
+    fn format_event(&self, event: &Handle) -> Option<String> {
+        let text = read_wide(|size, buf, used| unsafe {
+            EvtFormatMessage(
+                self.meta.0, event.0, 0, 0, null(), EvtFormatMessageEvent, size, buf, used,
+            )
+        });
+        // Windows puts invisible direction marks around dates.
+        text.ok().map(|text| text.replace(['\u{200e}', '\u{200f}'], ""))
+    }
 }
 
 type TemplateKey = (String, u32, u32, u32);
-static TEMPLATES: Mutex<Option<HashMap<TemplateKey, Option<Arc<str>>>>> = Mutex::new(None);
 
-/// The message template of an event, if this machine has the provider installed.
-pub fn template(name: &str, id: u32, version: u32, qualifiers: u32) -> Option<Arc<str>> {
-    let key = (name.to_owned(), id, version, qualifiers);
-    if let Some(t) = TEMPLATES.lock().unwrap().get_or_insert_default().get(&key) {
-        return t.clone();
+/// What one computer knows about event providers.
+#[derive(Default)]
+struct Cache {
+    providers: Mutex<HashMap<String, Option<Arc<Provider>>>>,
+    templates: Mutex<HashMap<TemplateKey, Option<Arc<str>>>>,
+}
+
+impl Cache {
+    fn provider(&self, server: Option<&Server>, name: &str) -> Option<Arc<Provider>> {
+        let mut cache = self.providers.lock().unwrap();
+        if let Some(p) = cache.get(name) {
+            return p.clone();
+        }
+        let p = Provider::open(server, name).map(Arc::new);
+        cache.insert(name.to_owned(), p.clone());
+        p
     }
-    let t: Option<Arc<str>> = provider(name)
-        .and_then(|p| p.template(id, version, qualifiers))
-        .map(Into::into);
-    TEMPLATES.lock().unwrap().get_or_insert_default().insert(key, t.clone());
-    t
+
+    fn template(&self, server: Option<&Server>, key: TemplateKey) -> Option<Arc<str>> {
+        if let Some(t) = self.templates.lock().unwrap().get(&key) {
+            return t.clone();
+        }
+        let t: Option<Arc<str>> = self
+            .provider(server, &key.0)
+            .and_then(|p| p.template(server.is_some(), key.1, key.2, key.3))
+            .map(Into::into);
+        self.templates.lock().unwrap().insert(key, t.clone());
+        t
+    }
+}
+
+static LOCAL: LazyLock<Cache> = LazyLock::new(Cache::default);
+
+/// The message template of an event. This computer is asked first because it is much faster,
+/// then the server that the event came from.
+pub fn template(
+    server: Option<&Server>,
+    name: &str,
+    id: u32,
+    version: u32,
+    qualifiers: u32,
+) -> Option<Arc<str>> {
+    let key = (name.to_owned(), id, version, qualifiers);
+    LOCAL
+        .template(None, key.clone())
+        .or_else(|| server.and_then(|s| s.cache.template(Some(s), key)))
 }
 
 /// The message exactly as Event Viewer shows it.
-pub fn format_event(event: &Handle, provider_name: &str) -> Option<String> {
-    let p = provider(provider_name)?;
-    read_wide(|size, buf, used| unsafe {
-        EvtFormatMessage(
-            p.meta.0, event.0, 0, 0, null(), EvtFormatMessageEvent, size, buf, used,
-        )
+pub fn format_event(server: Option<&Server>, event: &Handle, provider: &str) -> Option<String> {
+    let local = LOCAL.provider(None, provider).and_then(|p| p.format_event(event));
+    local.or_else(|| {
+        server.and_then(|s| s.cache.provider(Some(s), provider)?.format_event(event))
     })
-    .ok()
-    // Windows puts invisible direction marks around dates.
-    .map(|text| text.replace(['\u{200e}', '\u{200f}'], ""))
 }
 
 static ACCOUNTS: Mutex<Option<HashMap<String, Arc<str>>>> = Mutex::new(None);

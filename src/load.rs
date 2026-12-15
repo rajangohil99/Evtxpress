@@ -1,7 +1,7 @@
 //! Reads events from .evtx files and live channels on background threads.
 
 use crate::event::{Builder, Segment};
-use crate::winevt;
+use crate::winevt::{self, Server};
 use evtx::{EvtxChunkData, ParserSettings};
 use rayon::prelude::*;
 use std::fs::File;
@@ -16,18 +16,37 @@ const CHUNK: u64 = 65536;
 /// File chunks per segment, about 1 MB of log.
 const CHUNKS_PER_SEGMENT: u64 = 16;
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone)]
 pub enum Source {
     File(PathBuf),
-    Channel(String),
+    Channel {
+        name: String,
+        /// `None` for this computer.
+        server: Option<Arc<Server>>,
+        /// Only read events this recent.
+        hours: Option<u32>,
+    },
 }
 
 impl Source {
     pub fn name(&self) -> String {
         match self {
             Source::File(p) => p.display().to_string(),
-            Source::Channel(c) => c.clone(),
+            Source::Channel { name, server, hours } => {
+                let mut text = name.clone();
+                if let Some(server) = server {
+                    text += &format!(" on {}", server.name);
+                }
+                if let Some(hours) = hours {
+                    text += &format!(", last {hours} h");
+                }
+                text
+            }
         }
+    }
+
+    pub fn local_channel(name: &str) -> Self {
+        Source::Channel { name: name.to_owned(), server: None, hours: None }
     }
 }
 
@@ -48,7 +67,9 @@ pub fn load(source: &Source, cancel: &AtomicBool, tx: &Sender<Msg>, wake: &(dyn 
     let result = match pool {
         Ok(pool) => pool.install(|| match source {
             Source::File(path) => load_file(path, cancel, tx, wake),
-            Source::Channel(name) => load_channel(name, cancel, tx, wake),
+            Source::Channel { name, server, hours } => {
+                load_channel(name, server.as_ref(), *hours, cancel, tx, wake)
+            }
         }),
         Err(e) => Err(format!("Cannot start worker threads: {e}")),
     };
@@ -143,7 +164,7 @@ fn load_file(
         }
         let first = group * CHUNKS_PER_SEGMENT;
         let last = (first + CHUNKS_PER_SEGMENT).min(chunks);
-        let mut builder = Builder::new();
+        let mut builder = Builder::new(None);
         let mut errors = 0;
         for chunk in first..last {
             errors += read_chunk(&file, chunk, |_, xml| {
@@ -158,30 +179,61 @@ fn load_file(
     Ok(bad.into_inner() as usize)
 }
 
-fn channel_error(name: &str, code: u32) -> String {
-    if code == winevt::ACCESS_DENIED {
-        return format!(
-            "Reading the {name} log needs administrator rights. Close LogView, right-click \
-             logview.exe and choose Run as administrator. Or open an exported .evtx file."
-        );
+/// Explains an error of the event log API in terms of what to do about it.
+pub fn explain(server: Option<&Server>, what: &str, code: u32) -> String {
+    let text = winevt::error_text(code);
+    match (server, code) {
+        (None, winevt::ACCESS_DENIED) => format!(
+            "Reading {what} needs administrator rights. Close LogView, right-click logview.exe \
+             and choose Run as administrator. Or open an exported .evtx file."
+        ),
+        (None, _) => format!("Cannot read {what}: {text}"),
+        (Some(s), winevt::ACCESS_DENIED | 1326) => format!(
+            "{} refused access to {what}. Check the user name and password. The account must be \
+             in the server's Event Log Readers group, or an administrator.",
+            s.name
+        ),
+        (Some(s), winevt::SERVER_UNAVAILABLE) => format!(
+            "Cannot reach the event log service on {}. Check the name and the VPN. The server's \
+             firewall must allow its \"Remote Event Log Management\" rules.",
+            s.name
+        ),
+        (Some(s), 1825) => format!(
+            "{} did not accept this kind of sign-in. If it is not in a domain, use a local \
+             account: {}\\user.",
+            s.name,
+            s.name.split('.').next().unwrap_or("").to_uppercase()
+        ),
+        (Some(s), _) => format!("Cannot read {what} on {}: {text}", s.name),
     }
-    format!("Cannot read {name}: {}", winevt::error_text(code))
 }
 
 fn load_channel(
     name: &str,
+    server: Option<&Arc<Server>>,
+    hours: Option<u32>,
     cancel: &AtomicBool,
     tx: &Sender<Msg>,
     wake: &(dyn Fn() + Sync),
 ) -> Result<usize, String> {
-    let fail = |code| channel_error(name, code);
-    let total = winevt::record_count(name).unwrap_or(0).max(1);
-    let query = winevt::query(name, None, false).map_err(fail)?;
-    let (mut batch, mut read, bad) = (64, 0, AtomicU64::new(0));
+    let remote = server.map(|s| &**s);
+    let fail = |code| explain(remote, &format!("the {name} log"), code);
+    let total = winevt::record_count(remote, name).unwrap_or(0).max(1);
+    // The computer that holds the log does this filtering, so old events never travel.
+    let xpath = hours.map(|h| {
+        let ms = h as u64 * 3_600_000;
+        format!("*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]")
+    });
+    let query = winevt::query(remote, name, xpath.as_deref(), false).map_err(fail)?;
+    // Larger batches mean fewer round trips to a server.
+    let (mut batch, mut read, bad) =
+        (if remote.is_some() { 256 } else { 64 }, 0, AtomicU64::new(0));
+    // How many events to take before showing them. A slow link should show some soon.
+    let block = if remote.is_some() { 1024 } else { 4096 };
     loop {
         let mut events = Vec::new();
         let mut end = false;
-        while events.len() < 4096 && !cancel.load(Relaxed) {
+        while events.len() < block && !cancel.load(Relaxed) {
             match winevt::next(&query, batch) {
                 Ok(more) if more.is_empty() => {
                     end = true;
@@ -189,7 +241,7 @@ fn load_channel(
                 }
                 Ok(more) => events.extend(more),
                 Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
-                    batch = 1;
+                    batch /= 4;
                     winevt::seek(&query, (read + events.len()) as i64).map_err(fail)?;
                 }
                 Err(code) => return Err(fail(code)),
@@ -198,7 +250,7 @@ fn load_channel(
         read += events.len();
         let progress = (read as f32 / total as f32).min(1.0);
         events.par_chunks(512).for_each(|part| {
-            let mut builder = Builder::new();
+            let mut builder = Builder::new(server.cloned());
             for event in part {
                 match winevt::render_xml(event) {
                     Ok(xml) => builder.push(&xml, 0),
@@ -222,12 +274,13 @@ pub struct Detail {
 }
 
 pub fn detail(source: &Source, chunk: u32, record_id: u64, provider: &str) -> Detail {
-    let (path, is_file) = match source {
-        Source::File(p) => (p.display().to_string(), true),
-        Source::Channel(c) => (c.clone(), false),
+    let (path, server) = match source {
+        Source::File(p) => (p.display().to_string(), None),
+        Source::Channel { name, server, .. } => (name.clone(), server.as_deref()),
     };
+    let is_file = matches!(source, Source::File(_));
     let xpath = format!("*[System[EventRecordID={record_id}]]");
-    let event = winevt::query(&path, Some(&xpath), is_file)
+    let event = winevt::query(server, &path, Some(&xpath), is_file)
         .and_then(|q| winevt::next(&q, 1))
         .map(|mut events| events.pop());
     let mut xml = None;
@@ -243,7 +296,7 @@ pub fn detail(source: &Source, chunk: u32, record_id: u64, provider: &str) -> De
         });
     }
     let (message, rendered) = match &event {
-        Ok(Some(e)) => (winevt::format_event(e, provider), winevt::render_xml(e).ok()),
+        Ok(Some(e)) => (winevt::format_event(server, e, provider), winevt::render_xml(e).ok()),
         _ => (None, None),
     };
     let xml = match xml.or(rendered) {
@@ -312,14 +365,26 @@ mod tests {
     }
 
     /// Run by hand: LOGVIEW_LOG=<file or channel> cargo test --release -- --ignored --nocapture
+    /// For a server, also set LOGVIEW_SERVER, LOGVIEW_USER, LOGVIEW_PASSWORD and LOGVIEW_HOURS.
     #[test]
     #[ignore]
     fn measure() {
         let name = std::env::var("LOGVIEW_LOG").expect("set LOGVIEW_LOG");
-        let source = match name.ends_with(".evtx") {
-            true => Source::File(name.into()),
-            false => Source::Channel(name),
+        let var = |name| std::env::var(name).unwrap_or_default();
+        let source = match (name.ends_with(".evtx"), var("LOGVIEW_SERVER")) {
+            (true, _) => Source::File(name.into()),
+            (_, server) if server.is_empty() => Source::local_channel(&name),
+            (_, server) => {
+                let server = Server::connect(&server, &var("LOGVIEW_USER"), &var("LOGVIEW_PASSWORD"));
+                let server = Some(Arc::new(server.unwrap()));
+                Source::Channel { name, server, hours: var("LOGVIEW_HOURS").parse().ok() }
+            }
         };
+        if let Source::Channel { server, .. } = &source {
+            let start = std::time::Instant::now();
+            let logs = crate::list_channels(server.as_deref()).unwrap().len();
+            println!("{logs} logs listed in {:.2?}", start.elapsed());
+        }
         let start = std::time::Instant::now();
         let (segments, result) = load_all(&source);
         let loaded = start.elapsed();

@@ -370,7 +370,7 @@ mod tests {
     use crate::event::{Builder, tests::xml};
 
     fn sample() -> Segment {
-        let mut b = Builder::new();
+        let mut b = Builder::new(None);
         let bob = [("TargetUserName", "bob"), ("SubjectUserName", "SYSTEM")];
         b.push(&xml("2026-12-01T10:00:00Z", 4624, 4, "Auth", &bob), 0);
         b.push(&xml("2026-12-01T11:00:00Z", 4625, 2, "Auth", &[("Why", "bad password")]), 0);

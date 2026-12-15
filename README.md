@@ -21,6 +21,18 @@ You can also drop an `.evtx` file on the window, or use **Open file** and **Live
 Security log needs administrator rights, so right-click `logview.exe` and choose Run as
 administrator.
 
+## Servers
+
+Click **This computer** to connect to a server, then pick a log and how far back to read. The
+server filters by time, so only those events cross the network.
+
+- **User:** `DOMAIN\user`, or `SERVER\user` for a local account. A server outside a domain needs
+  a local account. Leave it empty to use your own sign-in.
+- **Rights:** the account must be in the server's Event Log Readers group, or an administrator.
+- **Firewall:** the server must allow its "Remote Event Log Management" rules (TCP 135 and the
+  dynamic RPC ports).
+- The password is not written to disk.
+
 ## Search and filter
 
 **Search** looks for text in the message, event data, provider, computer and user. The `.*`
@@ -60,7 +72,8 @@ run as a formula gets a leading apostrophe.
 - The table and Search build messages from the provider's template and the raw values. Windows
   translates some codes, so the table may say `status 0` where the detail pane says
   `STATUS_SUCCESS`. Search and CSV use the table's version.
-- If this computer lacks the provider that wrote an event, you see its event data instead.
+- If this computer lacks the provider that wrote an event, LogView asks the connected server.
+  If that fails too, you see the event data instead.
 - Rows stay in memory in compact form. The XML is read when you select an event.
 - A live log is a snapshot. Press F5 to read new events.
 - To show user names, Windows looks up account IDs. On a domain computer it may ask a domain
@@ -73,7 +86,8 @@ cargo test
 $env:LOGVIEW_LOG = 'C:\temp\System.evtx'; cargo test --release -- --ignored --nocapture
 ```
 
-The second command measures load time, memory and search time on a log of your choice.
+The second command measures load time, memory and search time on a log of your choice. For a
+server, also set the variables named above `measure` in `src/load.rs`.
 
 ## Code
 

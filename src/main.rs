@@ -16,6 +16,7 @@ use load::{Detail, Msg, Source};
 use query::Query;
 use rayon::prelude::*;
 use regex::Regex;
+use winevt::Server;
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -30,7 +31,7 @@ fn main() -> eframe::Result {
     let source = std::env::args_os().nth(1).map(|arg| {
         let path = PathBuf::from(&arg);
         let is_file = path.exists() || path.extension().is_some_and(|e| e == "evtx");
-        if is_file { Source::File(path) } else { Source::Channel(arg.display().to_string()) }
+        if is_file { Source::File(path) } else { Source::local_channel(&arg.to_string_lossy()) }
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
@@ -81,7 +82,8 @@ const COLUMNS: [(Col, &str, f32); 8] = [
 enum Note {
     Open(PathBuf),
     /// Name and record count of each channel that has events. No count means no access.
-    Channels(Vec<(String, Option<u64>)>),
+    Channels(Option<Arc<Server>>, Vec<(String, Option<u64>)>),
+    ConnectFailed(String),
     Status(String),
     Error(String),
 }
@@ -109,11 +111,29 @@ struct TimeRange {
     to_time: String,
 }
 
+/// The fields of the sign-in window.
+#[derive(Default)]
+struct SignIn {
+    open: bool,
+    name: String,
+    user: String,
+    password: String,
+    busy: bool,
+    error: Option<String>,
+}
+
 struct App {
     ctx: egui::Context,
     notes: (Sender<Note>, Receiver<Note>),
     channels: Vec<(String, Option<u64>)>,
     channel_search: String,
+    /// Whose logs `channels` lists. `None` is this computer.
+    server: Option<Arc<Server>>,
+    sign_in: SignIn,
+    /// Open the log list in the next frame.
+    show_logs: bool,
+    /// How far back to read a server's log, in hours.
+    hours: Option<u32>,
 
     source: Option<Source>,
     loading: Option<Loading>,
@@ -163,6 +183,10 @@ impl App {
             notes: channel(),
             channels: Vec::new(),
             channel_search: String::new(),
+            server: None,
+            sign_in: SignIn::default(),
+            show_logs: false,
+            hours: Some(24),
             source: None,
             loading: None,
             segments: Vec::new(),
@@ -195,8 +219,31 @@ impl App {
             detail: None,
             detail_job: None,
         };
-        app.background(|| Some(Note::Channels(list_channels())));
+        app.use_this_computer();
         app
+    }
+
+    fn use_this_computer(&self) {
+        self.background(|| {
+            Some(Note::Channels(None, list_channels(None).unwrap_or_default()))
+        });
+    }
+
+    fn connect(&mut self) {
+        let form = &mut self.sign_in;
+        (form.busy, form.error) = (true, None);
+        let (name, user) = (form.name.trim().to_owned(), form.user.trim().to_owned());
+        let password = std::mem::take(&mut form.password);
+        self.background(move || {
+            let server = match Server::connect(&name, &user, &password) {
+                Ok(s) => s,
+                Err(e) => return Some(Note::ConnectFailed(winevt::error_text(e))),
+            };
+            Some(match list_channels(Some(&server)) {
+                Ok(channels) => Note::Channels(Some(Arc::new(server)), channels),
+                Err(e) => Note::ConnectFailed(load::explain(Some(&server), "its logs", e)),
+            })
+        });
     }
 
     /// Runs `f` on its own thread and delivers what it returns.
@@ -273,7 +320,16 @@ impl App {
         while let Ok(note) = self.notes.1.try_recv() {
             match note {
                 Note::Open(path) => self.open(Source::File(path)),
-                Note::Channels(channels) => self.channels = channels,
+                Note::Channels(server, channels) => {
+                    if server.is_some() {
+                        self.sign_in = SignIn::default();
+                        self.show_logs = true;
+                    }
+                    (self.server, self.channels) = (server, channels);
+                }
+                Note::ConnectFailed(text) => {
+                    (self.sign_in.busy, self.sign_in.error) = (false, Some(text));
+                }
                 Note::Status(text) => self.status = text,
                 Note::Error(text) => self.error = Some(text),
             }
@@ -445,8 +501,20 @@ impl App {
             if ui.button("Open file...").on_hover_text("Ctrl+O, or drop a file here").clicked() {
                 self.pick_file();
             }
+            let computer = match &self.server {
+                Some(server) => format!("Server: {}", server.name),
+                None => "This computer".to_owned(),
+            };
+            let servers = ui.button(computer).on_hover_text("Connect to a server");
+            if servers.clicked() {
+                self.sign_in.open = true;
+            }
             let button = ui.button("Live log ▼");
-            egui::Popup::from_toggle_button_response(&button)
+            let popup = egui::Popup::from_toggle_button_response(&button);
+            if std::mem::take(&mut self.show_logs) {
+                egui::Popup::open_id(ui.ctx(), popup.get_id());
+            }
+            popup
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| self.channel_list(ui));
             let reload = egui::Button::new("Reload");
@@ -495,6 +563,16 @@ impl App {
 
     fn channel_list(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(420.0);
+        if self.server.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Read the last");
+                for (label, hours) in
+                    [("hour", Some(1)), ("24 hours", Some(24)), ("7 days", Some(168)), ("all", None)]
+                {
+                    ui.selectable_value(&mut self.hours, hours, label);
+                }
+            });
+        }
         ui.add(TextEdit::singleline(&mut self.channel_search).hint_text("Find a log"));
         let want = self.channel_search.to_lowercase();
         let mut picked = None;
@@ -508,6 +586,7 @@ impl App {
                 }
                 let count = match count {
                     Some(n) => n.to_string(),
+                    None if self.server.is_some() => String::new(),
                     None => "needs administrator".into(),
                 };
                 let button = egui::Button::new(name).right_text(RichText::new(count).weak());
@@ -518,7 +597,66 @@ impl App {
             }
         });
         if let Some(name) = picked {
-            self.open(Source::Channel(name));
+            self.open_channel(name);
+        }
+    }
+
+    /// Opens a log of the computer that the log list shows.
+    fn open_channel(&mut self, name: String) {
+        let server = self.server.clone();
+        let hours = self.hours.filter(|_| server.is_some());
+        self.open(Source::Channel { name, server, hours });
+    }
+
+    fn sign_in_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.sign_in.open;
+        let (mut connect, mut local) = (false, false);
+        let window = egui::Window::new("Connect to a server").open(&mut open).resizable(false);
+        window.default_pos([100.0, 60.0]).show(ctx, |ui| {
+            let form = &mut self.sign_in;
+            let mut enter = false;
+            ui.add_enabled_ui(!form.busy, |ui| {
+                egui::Grid::new("sign in").show(ui, |ui| {
+                    for (label, hint, text) in [
+                        ("Server", "srv1.example.com", &mut form.name),
+                        ("User", "DOMAIN\\user, or empty for yourself", &mut form.user),
+                        ("Password", "", &mut form.password),
+                    ] {
+                        ui.label(label);
+                        let edit = TextEdit::singleline(text).password(label == "Password");
+                        let edit = ui.add_sized([280.0, 20.0], edit.hint_text(hint));
+                        enter |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.end_row();
+                    }
+                });
+                ui.weak("For a server outside a domain, use SERVER\\user. Nothing is saved.");
+                ui.horizontal(|ui| {
+                    let ready = !form.name.trim().is_empty();
+                    let button = ui.add_enabled(ready, egui::Button::new("Connect"));
+                    connect = button.clicked() || enter && ready;
+                    if self.server.is_some() {
+                        local = ui.button("Back to this computer").clicked();
+                    }
+                });
+            });
+            if form.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Connecting...");
+                });
+            }
+            if let Some(error) = &form.error {
+                ui.set_max_width(380.0);
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+        self.sign_in.open = open && !local;
+        if connect {
+            self.connect();
+        }
+        if local {
+            (self.server, self.channels) = (None, Vec::new());
+            self.use_this_computer();
         }
     }
 
@@ -724,7 +862,7 @@ impl App {
             ui.add_space(12.0);
             for name in ["System", "Application", "Security"] {
                 if ui.add(egui::Button::new(name).min_size([160.0, 28.0].into())).clicked() {
-                    self.open(Source::Channel(name.into()));
+                    self.open_channel(name.into());
                 }
             }
         });
@@ -746,6 +884,7 @@ impl eframe::App for App {
             ui.add_space(2.0);
         });
         self.time_range(&ui.ctx().clone());
+        self.sign_in_window(&ui.ctx().clone());
         self.update_filter();
         self.update_detail();
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -764,14 +903,20 @@ impl eframe::App for App {
     }
 }
 
-fn list_channels() -> Vec<(String, Option<u64>)> {
-    let mut channels: Vec<_> = winevt::channels()
-        .into_par_iter()
-        .filter_map(|name| match winevt::record_count(&name) {
-            Ok(0) => None,
-            Ok(n) => Some((name, Some(n))),
-            Err(winevt::ACCESS_DENIED) => Some((name, None)),
-            Err(_) => None,
+fn list_channels(server: Option<&Server>) -> winevt::Result<Vec<(String, Option<u64>)>> {
+    let names = winevt::channels(server)?.into_par_iter();
+    let mut channels: Vec<_> = names
+        .filter_map(|name| {
+            if server.is_some() {
+                // Counting takes a server about 0.1 s per log, and it has over a thousand.
+                return Some((name, None));
+            }
+            match winevt::record_count(None, &name) {
+                Ok(0) => None,
+                Ok(n) => Some((name, Some(n))),
+                Err(winevt::ACCESS_DENIED) => Some((name, None)),
+                Err(_) => None,
+            }
         })
         .collect();
     // The three that everybody wants go first.
@@ -780,7 +925,7 @@ fn list_channels() -> Vec<(String, Option<u64>)> {
         top.iter().position(|t| *t == name).unwrap_or(top.len())
     };
     channels.sort_by_cached_key(|(name, _)| (rank(name), name.to_lowercase()));
-    channels
+    Ok(channels)
 }
 
 fn sort_rows(rows: &mut [RowRef], segments: &[Arc<Segment>], (col, descending): (Col, bool)) {
@@ -957,7 +1102,7 @@ mod tests {
 
     #[test]
     fn sorts_rows() {
-        let mut b = event::Builder::new();
+        let mut b = event::Builder::new(None);
         for (minute, id) in [(1, 5), (2, 9), (3, 5)] {
             let time = format!("2026-12-01T10:0{minute}:00Z");
             b.push(&event::tests::xml(&time, id, 4, "P", &[]), 0);

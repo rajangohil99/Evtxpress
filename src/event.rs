@@ -172,11 +172,13 @@ pub struct Builder {
     templates: HashMap<(u32, u32, u32, u32), u32>,
     /// Records whose XML could not be read.
     pub bad: usize,
+    /// Where to ask for message templates that this computer lacks.
+    server: Option<Arc<winevt::Server>>,
 }
 
 impl Builder {
-    pub fn new() -> Self {
-        let mut b = Self::default();
+    pub fn new(server: Option<Arc<winevt::Server>>) -> Self {
+        let mut b = Self { server, ..Self::default() };
         b.intern("");
         b
     }
@@ -279,7 +281,7 @@ impl Builder {
         let template = match self.templates.get(&key) {
             Some(&t) => t,
             None => {
-                let t = winevt::template(provider_name, id, version, qualifiers);
+                let t = winevt::template(self.server.as_deref(), provider_name, id, version, qualifiers);
                 let t = t.map_or(0, |t| self.intern_arc(t));
                 self.templates.insert(key, t);
                 t
@@ -380,7 +382,7 @@ pub mod tests {
 
     #[test]
     fn reads_columns_and_falls_back_to_event_data() {
-        let mut b = Builder::new();
+        let mut b = Builder::new(None);
         let data = [("TargetUserName", "bob"), ("TargetDomainName", "CORP"), ("X", "a&amp;b")];
         b.push(&xml("2026-12-01T10:00:00.1234567Z", 4624, 2, "No Such Provider", &data), 3);
         b.push(&xml("2026-12-01T10:00:01Z", 1, 0, "No Such Provider", &[]), 3);
@@ -396,7 +398,7 @@ pub mod tests {
 
     #[test]
     fn survives_control_characters_and_counts_garbage() {
-        let mut b = Builder::new();
+        let mut b = Builder::new(None);
         b.push(&xml("2026-12-01T10:00:00Z", 1, 4, "P", &[("a", "x&#x1;y\u{2}z&#65;")]), 0);
         b.push("<Event><System/></Event>", 0);
         b.push("not xml", 0);
