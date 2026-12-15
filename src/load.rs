@@ -1,0 +1,365 @@
+//! Reads events from .evtx files and live channels on background threads.
+
+use crate::event::{Builder, Segment};
+use crate::winevt;
+use evtx::{EvtxChunkData, ParserSettings};
+use rayon::prelude::*;
+use std::fs::File;
+use std::io;
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, mpsc::Sender};
+
+const HEADER: u64 = 4096;
+const CHUNK: u64 = 65536;
+/// File chunks per segment, about 1 MB of log.
+const CHUNKS_PER_SEGMENT: u64 = 16;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Source {
+    File(PathBuf),
+    Channel(String),
+}
+
+impl Source {
+    pub fn name(&self) -> String {
+        match self {
+            Source::File(p) => p.display().to_string(),
+            Source::Channel(c) => c.clone(),
+        }
+    }
+}
+
+pub enum Msg {
+    Segment(Segment),
+    /// Fraction done, 0 to 1.
+    Progress(f32),
+    /// The number of unreadable records and chunks, or why loading failed.
+    Done(Result<usize, String>),
+}
+
+/// Loads everything from `source`. `wake` runs after each message.
+pub fn load(source: &Source, cancel: &AtomicBool, tx: &Sender<Msg>, wake: &(dyn Fn() + Sync)) {
+    // A pool of its own, so that filtering does not queue behind parsing. One core stays free
+    // for the window.
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads((cores - 1).max(1)).build();
+    let result = match pool {
+        Ok(pool) => pool.install(|| match source {
+            Source::File(path) => load_file(path, cancel, tx, wake),
+            Source::Channel(name) => load_channel(name, cancel, tx, wake),
+        }),
+        Err(e) => Err(format!("Cannot start worker threads: {e}")),
+    };
+    let _ = tx.send(Msg::Done(result));
+    wake();
+}
+
+fn send(builder: Builder, tx: &Sender<Msg>, progress: f32, wake: &(dyn Fn() + Sync)) {
+    let segment = builder.finish();
+    if !segment.rows.is_empty() {
+        let _ = tx.send(Msg::Segment(segment));
+    }
+    let _ = tx.send(Msg::Progress(progress));
+    wake();
+}
+
+fn open_evtx(path: &Path) -> Result<(File, u64), String> {
+    let read = || -> io::Result<(File, u64, [u8; 8])> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut magic = [0; 8];
+        read_at(&file, 0, &mut magic)?;
+        Ok((file, len, magic))
+    };
+    let (file, len, magic) = read().map_err(|e| {
+        let hint = match e.kind() {
+            io::ErrorKind::PermissionDenied => " Run LogView as administrator, or copy the file.",
+            _ => "",
+        };
+        format!("Cannot open {}: {e}.{hint}", path.display())
+    })?;
+    if &magic != b"ElfFile\0" {
+        return Err(format!("{} is not an .evtx event log.", path.display()));
+    }
+    Ok((file, len.saturating_sub(HEADER).div_ceil(CHUNK)))
+}
+
+/// Fills `buf` from `offset`. Returns how much the file had.
+fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64)? {
+            0 => break,
+            n => done += n,
+        }
+    }
+    Ok(done)
+}
+
+/// Calls `f(record_id, xml)` for each record of a chunk until it returns false.
+/// Returns how many errors it met.
+fn read_chunk(file: &File, chunk: u64, mut f: impl FnMut(u64, &str) -> bool) -> usize {
+    // A file that was cut off ends in a partial chunk. Zeros read as free space.
+    let mut data = vec![0; CHUNK as usize];
+    if read_at(file, HEADER + chunk * CHUNK, &mut data).is_err() {
+        return 1;
+    }
+    if data[..8].iter().all(|&b| b == 0) {
+        return 0; // never used
+    }
+    let Ok(mut data) = EvtxChunkData::new(data, false) else {
+        return 1;
+    };
+    let Ok(mut records) = data.parse(Arc::new(ParserSettings::new().indent(false))) else {
+        return 1;
+    };
+    let mut bad = 0;
+    for record in records.iter() {
+        match record.and_then(|r| r.into_xml()) {
+            Ok(r) => {
+                if !f(r.event_record_id, &r.data) {
+                    break;
+                }
+            }
+            Err(_) => bad += 1,
+        }
+    }
+    bad
+}
+
+fn load_file(
+    path: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<Msg>,
+    wake: &(dyn Fn() + Sync),
+) -> Result<usize, String> {
+    let (file, chunks) = open_evtx(path)?;
+    let (done, bad) = (AtomicU64::new(0), AtomicU64::new(0));
+    (0..chunks.div_ceil(CHUNKS_PER_SEGMENT)).into_par_iter().for_each(|group| {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        let first = group * CHUNKS_PER_SEGMENT;
+        let last = (first + CHUNKS_PER_SEGMENT).min(chunks);
+        let mut builder = Builder::new();
+        let mut errors = 0;
+        for chunk in first..last {
+            errors += read_chunk(&file, chunk, |_, xml| {
+                builder.push(xml, chunk as u32);
+                true
+            });
+        }
+        bad.fetch_add((errors + builder.bad) as u64, Relaxed);
+        let done = done.fetch_add(last - first, Relaxed) + last - first;
+        send(builder, tx, done as f32 / chunks as f32, wake);
+    });
+    Ok(bad.into_inner() as usize)
+}
+
+fn channel_error(name: &str, code: u32) -> String {
+    if code == winevt::ACCESS_DENIED {
+        return format!(
+            "Reading the {name} log needs administrator rights. Close LogView, right-click \
+             logview.exe and choose Run as administrator. Or open an exported .evtx file."
+        );
+    }
+    format!("Cannot read {name}: {}", winevt::error_text(code))
+}
+
+fn load_channel(
+    name: &str,
+    cancel: &AtomicBool,
+    tx: &Sender<Msg>,
+    wake: &(dyn Fn() + Sync),
+) -> Result<usize, String> {
+    let fail = |code| channel_error(name, code);
+    let total = winevt::record_count(name).unwrap_or(0).max(1);
+    let query = winevt::query(name, None, false).map_err(fail)?;
+    let (mut batch, mut read, bad) = (64, 0, AtomicU64::new(0));
+    loop {
+        let mut events = Vec::new();
+        let mut end = false;
+        while events.len() < 4096 && !cancel.load(Relaxed) {
+            match winevt::next(&query, batch) {
+                Ok(more) if more.is_empty() => {
+                    end = true;
+                    break;
+                }
+                Ok(more) => events.extend(more),
+                Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
+                    batch = 1;
+                    winevt::seek(&query, (read + events.len()) as i64).map_err(fail)?;
+                }
+                Err(code) => return Err(fail(code)),
+            }
+        }
+        read += events.len();
+        let progress = (read as f32 / total as f32).min(1.0);
+        events.par_chunks(512).for_each(|part| {
+            let mut builder = Builder::new();
+            for event in part {
+                match winevt::render_xml(event) {
+                    Ok(xml) => builder.push(&xml, 0),
+                    Err(_) => builder.bad += 1,
+                }
+            }
+            bad.fetch_add(builder.bad as u64, Relaxed);
+            send(builder, tx, progress, wake);
+        });
+        if end || cancel.load(Relaxed) {
+            return Ok(bad.into_inner() as usize);
+        }
+    }
+}
+
+/// What the detail pane loads on demand for the selected event.
+pub struct Detail {
+    pub xml: String,
+    /// The message as Windows renders it. `None` if the provider is not installed here.
+    pub message: Option<String>,
+}
+
+pub fn detail(source: &Source, chunk: u32, record_id: u64, provider: &str) -> Detail {
+    let (path, is_file) = match source {
+        Source::File(p) => (p.display().to_string(), true),
+        Source::Channel(c) => (c.clone(), false),
+    };
+    let xpath = format!("*[System[EventRecordID={record_id}]]");
+    let event = winevt::query(&path, Some(&xpath), is_file)
+        .and_then(|q| winevt::next(&q, 1))
+        .map(|mut events| events.pop());
+    let mut xml = None;
+    if let Source::File(path) = source
+        && let Ok((file, _)) = open_evtx(path)
+    {
+        // Windows refuses some damaged files, so the file's XML comes from our own parser.
+        read_chunk(&file, chunk as u64, |id, text| {
+            if id == record_id {
+                xml = Some(text.to_owned());
+            }
+            xml.is_none()
+        });
+    }
+    let (message, rendered) = match &event {
+        Ok(Some(e)) => (winevt::format_event(e, provider), winevt::render_xml(e).ok()),
+        _ => (None, None),
+    };
+    let xml = match xml.or(rendered) {
+        Some(x) => indent_xml(&x),
+        None => match event {
+            Err(code) => format!("Cannot read this event: {}", winevt::error_text(code)),
+            Ok(_) => "This event is no longer in the log.".to_owned(),
+        },
+    };
+    Detail { xml, message }
+}
+
+/// One element per line. Text content stays as it is.
+fn indent_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() * 5 / 4);
+    let mut depth = 0usize;
+    for (i, line) in xml.trim().split("><").enumerate() {
+        let closing = line.starts_with('/');
+        if i > 0 {
+            out.push_str(">\n");
+            depth = depth.saturating_sub(closing as usize);
+            out.extend(std::iter::repeat_n("  ", depth));
+            out.push('<');
+        }
+        out.push_str(line);
+        let self_closing = line.ends_with('/') || line.ends_with("/>") || line.contains("?>");
+        if !closing && !self_closing && !line.contains("</") {
+            depth += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indents_xml() {
+        let xml = "<a><b x='1'/><c>text</c><d><e></e></d></a>";
+        let want = "<a>\n  <b x='1'/>\n  <c>text</c>\n  <d>\n    <e>\n    </e>\n  </d>\n</a>";
+        assert_eq!(indent_xml(xml), want);
+    }
+
+    fn load_all(source: &Source) -> (Vec<Segment>, Result<usize, String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        load(source, &AtomicBool::new(false), &tx, &|| {});
+        let (mut segments, mut result) = (Vec::new(), Ok(0));
+        for msg in rx.try_iter() {
+            match msg {
+                Msg::Segment(s) => segments.push(s),
+                Msg::Done(r) => result = r,
+                Msg::Progress(_) => {}
+            }
+        }
+        (segments, result)
+    }
+
+    #[test]
+    fn rejects_files_that_are_not_logs() {
+        let path = std::env::temp_dir().join(format!("logview-{}.evtx", std::process::id()));
+        std::fs::write(&path, "hello, not a log").unwrap();
+        let (segments, result) = load_all(&Source::File(path.clone()));
+        std::fs::remove_file(path).unwrap();
+        assert!(segments.is_empty() && result.unwrap_err().contains("not an .evtx"));
+    }
+
+    /// Run by hand: LOGVIEW_LOG=<file or channel> cargo test --release -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn measure() {
+        let name = std::env::var("LOGVIEW_LOG").expect("set LOGVIEW_LOG");
+        let source = match name.ends_with(".evtx") {
+            true => Source::File(name.into()),
+            false => Source::Channel(name),
+        };
+        let start = std::time::Instant::now();
+        let (segments, result) = load_all(&source);
+        let loaded = start.elapsed();
+        let rows: usize = segments.iter().map(|s| s.rows.len()).sum();
+        let memory: usize = segments.iter().map(Segment::memory).sum();
+        println!("{rows} events in {loaded:.2?}, {} MB, bad: {result:?}", memory >> 20);
+
+        for text in ["error", "\"zzzz not there\""] {
+            let query = crate::query::Query::parse(text).unwrap();
+            let start = std::time::Instant::now();
+            let hits: usize = segments.par_iter().map(|s| query.filter(s).len()).sum();
+            println!("search {text}: {hits} hits in {:.2?}", start.elapsed());
+        }
+
+        // How often does our template rendering equal what Windows prints?
+        let (mut same, mut no_template, mut different) = (0, 0, 0);
+        let mut seen = std::collections::HashSet::new();
+        let step = (rows / 300).max(1);
+        let all = segments.iter().flat_map(|s| (0..s.rows.len()).map(move |i| (s, i)));
+        for (s, i) in all.step_by(step) {
+            let row = &s.rows[i];
+            let provider = s.text(i, crate::event::Field::Provider);
+            let Some(theirs) = detail(&source, row.chunk, row.record_id, provider).message else {
+                continue;
+            };
+            let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let ours = s.message(i);
+            if !s.has_template(i) {
+                no_template += 1;
+            } else if squash(&ours) == squash(&theirs) {
+                same += 1;
+                continue;
+            } else {
+                different += 1;
+            }
+            if seen.insert((provider.to_owned(), row.id)) {
+                let cut = |s: &str| squash(s).chars().take(160).collect::<String>();
+                println!("{provider} {}\n  ours   {}\n  theirs {}", row.id, cut(&ours), cut(&theirs));
+            }
+        }
+        println!("messages: {same} same, {different} different, {no_template} without template");
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "logview"
+version = "0.1.0"
+edition = "2024"
+description = "Fast native viewer for Windows event logs"
+
+[dependencies]
+eframe = "0.38.1"
+egui_extras = { version = "0.38.1", features = ["datepicker"] }
+evtx = { version = "0.17.0", default-features = false }
+jiff = "1.1.1"
+rayon = "1.12.0"
+regex = "1.13.2"
+rfd = { version = "0.18.0", default-features = false }
+roxmltree = "0.21.3"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_EventLog",
+] }
+
+[profile.release]
+strip = true
