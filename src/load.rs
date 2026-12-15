@@ -260,18 +260,17 @@ fn load_file(
     Ok(bad.into_inner() as usize)
 }
 
+pub const NEEDS_ADMIN: &str = " needs administrator rights.";
+
 /// Explains an error of the event log API in terms of what to do about it.
 pub fn explain(server: Option<&Server>, what: &str, code: u32) -> String {
     let text = winevt::error_text(code);
     match (server, code) {
-        (None, winevt::ACCESS_DENIED) => format!(
-            "Reading {what} needs administrator rights. Close LogView, right-click logview.exe \
-             and choose Run as administrator. Or open an exported .evtx file."
-        ),
+        (None, winevt::ACCESS_DENIED) => format!("Reading {what}{NEEDS_ADMIN}"),
         (None, _) => format!("Cannot read {what}: {text}"),
         (Some(s), winevt::ACCESS_DENIED | 1326) => format!(
-            "{} refused access to {what}. Check the user name and password. The account must be \
-             in the server's Event Log Readers group, or an administrator.",
+            "{} refused access to {what}. The account must be in the server's Event Log Readers \
+             group, or an administrator. If you entered a password, check it.",
             s.name
         ),
         (Some(s), winevt::SERVER_UNAVAILABLE) => format!(
@@ -280,8 +279,8 @@ pub fn explain(server: Option<&Server>, what: &str, code: u32) -> String {
             s.name
         ),
         (Some(s), 1825) => format!(
-            "{} did not accept this kind of sign-in. If it is not in a domain, use a local \
-             account: {}\\user.",
+            "{} did not accept your sign-in. If it is not in a domain, use another account: \
+             {}\\user.",
             s.name,
             s.name.split('.').next().unwrap_or("").to_uppercase()
         ),
@@ -512,6 +511,17 @@ mod tests {
             let start = Instant::now();
             let hits: usize = segments.par_iter().map(|s| query.filter(s).len()).sum();
             println!("search {text}: {hits} hits in {:.2?}", start.elapsed());
+        }
+
+        for f in crate::filters::BUILT_IN {
+            let query = crate::query::Query::parse(f.query).unwrap();
+            let mut ids = std::collections::BTreeMap::new();
+            for s in &segments {
+                for row in query.filter(s) {
+                    *ids.entry(s.rows[row as usize].id).or_insert(0) += 1;
+                }
+            }
+            println!("filter {}: {ids:?}", f.name);
         }
 
         // How often does our template rendering equal what Windows prints?

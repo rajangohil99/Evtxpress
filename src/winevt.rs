@@ -9,6 +9,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::LookupAccountSidW;
 use windows_sys::Win32::System::EventLog::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub const ACCESS_DENIED: u32 = 5;
 pub const SERVER_UNAVAILABLE: u32 = 1722;
@@ -65,6 +67,36 @@ fn read_wide(mut f: impl FnMut(u32, *mut u16, *mut u32) -> i32) -> Result<String
 
 pub fn error_text(code: u32) -> String {
     std::io::Error::from_raw_os_error(code as i32).to_string()
+}
+
+/// Starts this program again with administrator rights. False if the user said no.
+pub fn run_as_admin(args: &[&str]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let args: Vec<_> = args.iter().map(|a| quote_arg(a)).collect();
+    let [verb, exe, args] = ["runas", &exe.to_string_lossy(), &args.join(" ")].map(wide);
+    let (none, show) = (null(), SW_SHOWNORMAL);
+    let result = unsafe {
+        ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), none, show)
+    };
+    // Documented as: anything above 32 is success.
+    result as usize > 32
+}
+
+/// Quotes an argument the way that programs on Windows take it apart.
+fn quote_arg(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        if c == '"' {
+            // Backslashes are only special in front of a quote.
+            out.extend(std::iter::repeat_n('\\', slashes + 1));
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', slashes));
+    out.push('"');
+    out
 }
 
 /// A signed-in connection to another computer's event logs.
@@ -358,4 +390,15 @@ fn lookup_sid(sid: &str) -> Option<String> {
     }
     let (name, domain) = (from_wide(&name), from_wide(&domain));
     Some(if domain.is_empty() { name } else { format!("{domain}\\{name}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_arg;
+
+    #[test]
+    fn quotes_arguments() {
+        assert_eq!(quote_arg("Security"), r#""Security""#);
+        assert_eq!(quote_arg(r#"a:="b c" "C:\x\" d\"#), r#""a:=\"b c\" \"C:\x\\\" d\\""#);
+    }
 }

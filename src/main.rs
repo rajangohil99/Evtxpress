@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 const ROW_HEIGHT: f32 = 20.0;
 
+/// Usage: logview [file or log name] [filter]
 fn main() -> eframe::Result {
+    let filter = std::env::args_os().nth(2);
     let source = std::env::args_os().nth(1).map(|arg| {
         let path = PathBuf::from(&arg);
         let is_file = path.exists() || path.extension().is_some_and(|e| e == "evtx");
@@ -42,12 +44,23 @@ fn main() -> eframe::Result {
         "LogView",
         options,
         Box::new(|cc| {
+            // Without a graphics card, filling a panel takes 0.1 s. `clear_color` is free.
+            cc.egui_ctx.all_styles_mut(|style| style.visuals.panel_fill = Color32::TRANSPARENT);
             // The default dark theme is too dim to read a dense table in.
             cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
                 style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(205);
                 style.visuals.error_fg_color = Color32::from_rgb(255, 120, 110);
             });
             let mut app = App::new(&cc.egui_ctx);
+            app.software = cc.wgpu_render_state.as_ref().is_some_and(|state| {
+                state.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
+            });
+            if app.software {
+                cc.egui_ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            }
+            if let Some(filter) = filter {
+                app.query = filter.to_string_lossy().into_owned();
+            }
             if let Some(source) = source {
                 app.open(source);
             }
@@ -119,6 +132,8 @@ struct TimeRange {
 struct SignIn {
     open: bool,
     name: String,
+    /// Sign in with `user` and `password` instead of as the Windows user.
+    other_account: bool,
     user: String,
     password: String,
     busy: bool,
@@ -127,6 +142,8 @@ struct SignIn {
 
 struct App {
     ctx: egui::Context,
+    /// There is no graphics card, so each painted pixel costs time.
+    software: bool,
     notes: (Sender<Note>, Receiver<Note>),
     channels: Vec<(String, Option<u64>)>,
     channel_search: String,
@@ -189,6 +206,7 @@ impl App {
         let now = Timestamp::now().to_zoned_datetime(TimeZone::system()).datetime();
         let mut app = Self {
             ctx: ctx.clone(),
+            software: false,
             notes: channel(),
             channels: Vec::new(),
             channel_search: String::new(),
@@ -245,8 +263,9 @@ impl App {
     fn connect(&mut self) {
         let form = &mut self.sign_in;
         (form.busy, form.error) = (true, None);
-        let (name, user) = (form.name.trim().to_owned(), form.user.trim().to_owned());
+        let name = form.name.trim().to_owned();
         let password = std::mem::take(&mut form.password);
+        let user = if form.other_account { form.user.trim().to_owned() } else { String::new() };
         self.background(move || {
             let server = match Server::connect(&name, &user, &password) {
                 Ok(s) => s,
@@ -554,7 +573,7 @@ impl App {
             if servers.clicked() {
                 self.sign_in.open = true;
             }
-            let button = ui.button("Live log ▼");
+            let button = ui.button("Open log ▼");
             let popup = egui::Popup::from_toggle_button_response(&button);
             if std::mem::take(&mut self.show_logs) {
                 egui::Popup::open_id(ui.ctx(), popup.get_id());
@@ -572,7 +591,7 @@ impl App {
             let live = self.loading.as_ref().is_some_and(|l| l.live);
             let button = ui.add_enabled(is_log, egui::Button::new("Live view").selected(live));
             let button = button.on_hover_text("Show only events that arrive from now on");
-            if button.on_disabled_hover_text("Open a live log first").clicked()
+            if button.on_disabled_hover_text("Open a log of a computer first").clicked()
                 && let Some(source) = self.source.clone()
             {
                 match live {
@@ -611,6 +630,13 @@ impl App {
         }
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
+                if error.ends_with(load::NEEDS_ADMIN)
+                    && let Some(Source::Channel { name, .. }) = &self.source
+                    && ui.button("Restart as administrator").clicked()
+                    && winevt::run_as_admin(&[name, &self.query])
+                {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 if ui.small_button("Dismiss").clicked() {
                     self.error = None;
                 }
@@ -741,11 +767,13 @@ impl App {
             let mut enter = false;
             ui.add_enabled_ui(!form.busy, |ui| {
                 egui::Grid::new("sign in").show(ui, |ui| {
-                    for (label, hint, text) in [
+                    let fields = [
                         ("Server", "srv1.example.com", &mut form.name),
-                        ("User", "DOMAIN\\user, or empty for yourself", &mut form.user),
+                        ("User", "DOMAIN\\user or SERVER\\user", &mut form.user),
                         ("Password", "", &mut form.password),
-                    ] {
+                    ];
+                    let shown = if form.other_account { 3 } else { 1 };
+                    for (label, hint, text) in fields.into_iter().take(shown) {
                         ui.label(label);
                         let edit = TextEdit::singleline(text).password(label == "Password");
                         let edit = ui.add_sized([280.0, 20.0], edit.hint_text(hint));
@@ -753,9 +781,14 @@ impl App {
                         ui.end_row();
                     }
                 });
-                ui.weak("For a server outside a domain, use SERVER\\user. Nothing is saved.");
+                ui.checkbox(&mut form.other_account, "Use another account");
+                ui.weak(match form.other_account {
+                    true => "The password is not saved.",
+                    false => "Connects with your Windows sign-in.",
+                });
                 ui.horizontal(|ui| {
-                    let ready = !form.name.trim().is_empty();
+                    let ready = !form.name.trim().is_empty()
+                        && !(form.other_account && form.user.trim().is_empty());
                     let button = ui.add_enabled(ready, egui::Button::new("Connect"));
                     connect = button.clicked() || enter && ready;
                     if self.server.is_some() {
@@ -854,7 +887,7 @@ impl App {
         let mut sort = self.sort;
 
         let mut table = TableBuilder::new(ui)
-            .striped(true)
+            .striped(!self.software)
             .sense(egui::Sense::click())
             .auto_shrink(false)
             .animate_scrolling(false)
@@ -1007,7 +1040,7 @@ impl App {
     fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.35);
-            ui.heading("Drop an .evtx file here, or open a live log");
+            ui.heading("Drop an .evtx file here, or open a log");
             ui.add_space(12.0);
             for name in ["System", "Application", "Security"] {
                 if ui.add(egui::Button::new(name).min_size([160.0, 28.0].into())).clicked() {
@@ -1019,6 +1052,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let theme = if visuals.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() };
+        theme.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.receive();
         self.keys(ui);
