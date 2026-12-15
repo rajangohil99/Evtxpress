@@ -10,6 +10,7 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc::Sender};
+use std::time::{Duration, Instant};
 
 const HEADER: u64 = 4096;
 const CHUNK: u64 = 65536;
@@ -75,6 +76,86 @@ pub fn load(source: &Source, cancel: &AtomicBool, tx: &Sender<Msg>, wake: &(dyn 
     };
     let _ = tx.send(Msg::Done(result));
     wake();
+}
+
+/// How often a live view asks for new events.
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Sends only the events that arrive from now on, until cancelled.
+pub fn watch(source: &Source, cancel: &AtomicBool, tx: &Sender<Msg>, wake: &(dyn Fn() + Sync)) {
+    let result = match source {
+        Source::File(_) => Err("A file gets no new events.".to_owned()),
+        Source::Channel { name, server, .. } => {
+            watch_channel(name, server.as_ref(), cancel, tx, wake)
+                .map_err(|code| explain(server.as_deref(), &format!("the {name} log"), code))
+        }
+    };
+    let _ = tx.send(Msg::Done(result));
+    wake();
+}
+
+fn watch_channel(
+    name: &str,
+    server: Option<&Arc<Server>>,
+    cancel: &AtomicBool,
+    tx: &Sender<Msg>,
+    wake: &(dyn Fn() + Sync),
+) -> winevt::Result<usize> {
+    let remote = server.map(|s| &**s);
+    let newest = winevt::next(&winevt::query(remote, name, None, false)?, 1)?.pop();
+    // Stays `None` while the log is empty. Then every event is a new one.
+    let mut last = newest.as_ref().map(winevt::bookmark).transpose()?;
+    let (mut bad, mut failures) = (0, 0);
+    loop {
+        let wait = Instant::now();
+        while wait.elapsed() < WATCH_INTERVAL {
+            if cancel.load(Relaxed) {
+                return Ok(bad);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        match read_after(name, server, &mut last, cancel, tx, wake) {
+            Ok(n) => (bad, failures) = (bad + n, 0),
+            // A short network problem loses nothing, because the bookmark stays in place.
+            Err(_) if failures < 3 => failures += 1,
+            Err(code) => return Err(code),
+        }
+    }
+}
+
+/// Sends the events after `last` and moves it along. Returns how many were unreadable.
+fn read_after(
+    name: &str,
+    server: Option<&Arc<Server>>,
+    last: &mut Option<winevt::Handle>,
+    cancel: &AtomicBool,
+    tx: &Sender<Msg>,
+    wake: &(dyn Fn() + Sync),
+) -> winevt::Result<usize> {
+    let (mut batch, mut bad) = (64, 0);
+    let mut query = winevt::query_after(server.map(|s| &**s), name, last.as_ref())?;
+    while !cancel.load(Relaxed) {
+        let events = match winevt::next(&query, batch) {
+            Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
+                batch = 1;
+                query = winevt::query_after(server.map(|s| &**s), name, last.as_ref())?;
+                continue;
+            }
+            events => events?,
+        };
+        let Some(newest) = events.last() else { break };
+        *last = Some(winevt::bookmark(newest)?);
+        let mut builder = Builder::new(server.cloned());
+        for event in &events {
+            match winevt::render_xml(event) {
+                Ok(xml) => builder.push(&xml, 0),
+                Err(_) => builder.bad += 1,
+            }
+        }
+        bad += builder.bad;
+        send(builder, tx, 0.0, wake);
+    }
+    Ok(bad)
 }
 
 fn send(builder: Builder, tx: &Sender<Msg>, progress: f32, wake: &(dyn Fn() + Sync)) {
@@ -364,14 +445,10 @@ mod tests {
         assert!(segments.is_empty() && result.unwrap_err().contains("not an .evtx"));
     }
 
-    /// Run by hand: LOGVIEW_LOG=<file or channel> cargo test --release -- --ignored --nocapture
-    /// For a server, also set LOGVIEW_SERVER, LOGVIEW_USER, LOGVIEW_PASSWORD and LOGVIEW_HOURS.
-    #[test]
-    #[ignore]
-    fn measure() {
+    fn chosen_source() -> Source {
         let name = std::env::var("LOGVIEW_LOG").expect("set LOGVIEW_LOG");
         let var = |name| std::env::var(name).unwrap_or_default();
-        let source = match (name.ends_with(".evtx"), var("LOGVIEW_SERVER")) {
+        match (name.ends_with(".evtx"), var("LOGVIEW_SERVER")) {
             (true, _) => Source::File(name.into()),
             (_, server) if server.is_empty() => Source::local_channel(&name),
             (_, server) => {
@@ -379,13 +456,51 @@ mod tests {
                 let server = Some(Arc::new(server.unwrap()));
                 Source::Channel { name, server, hours: var("LOGVIEW_HOURS").parse().ok() }
             }
-        };
+        }
+    }
+
+    /// Run by hand like `measure`. Watches a log for 25 seconds.
+    #[test]
+    #[ignore]
+    fn watches() {
+        let (source, cancel) = (chosen_source(), AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = jiff::Timestamp::now().as_microsecond();
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch(&source, &cancel, &tx, &|| {}));
+            std::thread::sleep(Duration::from_secs(25));
+            cancel.store(true, Relaxed);
+        });
+        let mut ids = Vec::new();
+        for msg in rx.try_iter() {
+            match msg {
+                Msg::Segment(s) => {
+                    for (i, row) in s.rows.iter().enumerate() {
+                        let late = (row.time - start) as f32 / 1e6;
+                        println!("{late:.1} s: {} {}", row.id, s.text(i, crate::event::Field::Provider));
+                        ids.push(row.record_id);
+                    }
+                }
+                Msg::Done(result) => println!("done: {result:?}"),
+                Msg::Progress(_) => {}
+            }
+        }
+        println!("{} new events", ids.len());
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "out of order or repeated");
+    }
+
+    /// Run by hand: LOGVIEW_LOG=<file or channel> cargo test --release -- --ignored --nocapture
+    /// For a server, also set LOGVIEW_SERVER, LOGVIEW_USER, LOGVIEW_PASSWORD and LOGVIEW_HOURS.
+    #[test]
+    #[ignore]
+    fn measure() {
+        let source = chosen_source();
         if let Source::Channel { server, .. } = &source {
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             let logs = crate::list_channels(server.as_deref()).unwrap().len();
             println!("{logs} logs listed in {:.2?}", start.elapsed());
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let (segments, result) = load_all(&source);
         let loaded = start.elapsed();
         let rows: usize = segments.iter().map(|s| s.rows.len()).sum();
@@ -394,7 +509,7 @@ mod tests {
 
         for text in ["error", "\"zzzz not there\""] {
             let query = crate::query::Query::parse(text).unwrap();
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             let hits: usize = segments.par_iter().map(|s| query.filter(s).len()).sum();
             println!("search {text}: {hits} hits in {:.2?}", start.elapsed());
         }

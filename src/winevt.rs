@@ -124,6 +124,29 @@ pub fn query(
     })
 }
 
+/// Remembers where in its log `event` is.
+pub fn bookmark(event: &Handle) -> Result<Handle> {
+    let bookmark = handle(unsafe { EvtCreateBookmark(null()) })?;
+    check(unsafe { EvtUpdateBookmark(bookmark.0, event.0) })?;
+    Ok(bookmark)
+}
+
+/// Opens a query over the events after `bookmark`, oldest first. No bookmark means all events.
+pub fn query_after(
+    server: Option<&Server>,
+    channel: &str,
+    bookmark: Option<&Handle>,
+) -> Result<Handle> {
+    let path = wide(channel);
+    let query = handle(unsafe {
+        EvtQuery(session(server), path.as_ptr(), null(), EvtQueryChannelPath)
+    })?;
+    if let Some(bookmark) = bookmark {
+        check(unsafe { EvtSeek(query.0, 1, bookmark.0, 0, EvtSeekRelativeToBookmark) })?;
+    }
+    Ok(query)
+}
+
 /// The next `batch` events at most. Empty at the end of the result set.
 pub fn next(query: &Handle, batch: usize) -> Result<Vec<Handle>> {
     let mut raw = vec![0isize; batch];

@@ -3,6 +3,7 @@
 
 mod csv;
 mod event;
+mod filters;
 mod load;
 mod query;
 mod winevt;
@@ -93,6 +94,8 @@ struct Loading {
     cancel: Arc<AtomicBool>,
     progress: f32,
     start: Instant,
+    /// Waits for new events and ends only when stopped.
+    live: bool,
 }
 
 struct FilterJob {
@@ -135,7 +138,13 @@ struct App {
     /// How far back to read a server's log, in hours.
     hours: Option<u32>,
 
+    /// The filters that the user saved, and the name for the next one.
+    saved: filters::Saved,
+    save_name: String,
+
     source: Option<Source>,
+    /// Describes what the table holds.
+    title: String,
     loading: Option<Loading>,
     segments: Vec<Arc<Segment>>,
     total: usize,
@@ -178,7 +187,7 @@ impl Drop for App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         let now = Timestamp::now().to_zoned_datetime(TimeZone::system()).datetime();
-        let app = Self {
+        let mut app = Self {
             ctx: ctx.clone(),
             notes: channel(),
             channels: Vec::new(),
@@ -187,7 +196,10 @@ impl App {
             sign_in: SignIn::default(),
             show_logs: false,
             hours: Some(24),
+            saved: Vec::new(),
+            save_name: String::new(),
             source: None,
+            title: String::new(),
             loading: None,
             segments: Vec::new(),
             total: 0,
@@ -220,6 +232,7 @@ impl App {
             detail_job: None,
         };
         app.use_this_computer();
+        app.set_saved(filters::read());
         app
     }
 
@@ -257,6 +270,13 @@ impl App {
         });
     }
 
+    /// Asks the loader to end. What it has read stays.
+    fn stop_loading(&self) {
+        if let Some(loading) = &self.loading {
+            loading.cancel.store(true, Relaxed);
+        }
+    }
+
     fn stop_work(&mut self) {
         if let Some(loading) = self.loading.take() {
             loading.cancel.store(true, Relaxed);
@@ -266,7 +286,19 @@ impl App {
         }
     }
 
+    fn set_saved(&mut self, saved: std::io::Result<filters::Saved>) {
+        match saved {
+            Ok(saved) => self.saved = saved,
+            Err(e) => self.error = Some(format!("Cannot read or write your saved filters: {e}")),
+        }
+    }
+
     fn open(&mut self, source: Source) {
+        self.start(source, false);
+    }
+
+    /// Loads `source`, or shows only its new events if `live`.
+    fn start(&mut self, source: Source, live: bool) {
         self.stop_work();
         self.segments.clear();
         (self.total, self.covered) = (0, 0);
@@ -275,7 +307,15 @@ impl App {
         (self.detail, self.detail_job) = (None, None);
         self.error = None;
         self.status.clear();
-        let title = format!("{} - LogView", source.name());
+        self.title = match &source {
+            Source::Channel { name, server, .. } if live => {
+                let all = Source::Channel { name: name.clone(), server: server.clone(), hours: None };
+                let now = format_time(Timestamp::now().as_microsecond());
+                format!("{}, new events since {}", all.name(), &now[11..19])
+            }
+            _ => source.name(),
+        };
+        let title = format!("{} - LogView", self.title);
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
 
         let (tx, rx) = channel();
@@ -285,10 +325,12 @@ impl App {
             cancel: cancel.clone(),
             progress: 0.0,
             start: Instant::now(),
+            live,
         });
         self.source = Some(source.clone());
         let ctx = self.ctx.clone();
-        thread::spawn(move || load::load(&source, &cancel, &tx, &|| ctx.request_repaint()));
+        let run = if live { load::watch } else { load::load };
+        thread::spawn(move || run(&source, &cancel, &tx, &|| ctx.request_repaint()));
     }
 
     fn pick_file(&self) {
@@ -352,7 +394,10 @@ impl App {
         {
             let seconds = loading.start.elapsed().as_secs_f32();
             let verb = if loading.cancel.load(Relaxed) { "Cancelled after" } else { "Loaded in" };
-            self.status = format!("{verb} {seconds:.1} s");
+            self.status = match loading.live {
+                true => "Live view stopped. Reload shows the whole log again".to_owned(),
+                false => format!("{verb} {seconds:.1} s"),
+            };
             match result {
                 Ok(0) => {}
                 Ok(bad) => self.status += &format!(", {bad} damaged records or blocks skipped"),
@@ -523,13 +568,23 @@ impl App {
             {
                 self.open(source);
             }
+            let is_log = matches!(self.source, Some(Source::Channel { .. }));
+            let live = self.loading.as_ref().is_some_and(|l| l.live);
+            let button = ui.add_enabled(is_log, egui::Button::new("Live view").selected(live));
+            let button = button.on_hover_text("Show only events that arrive from now on");
+            if button.on_disabled_hover_text("Open a live log first").clicked()
+                && let Some(source) = self.source.clone()
+            {
+                match live {
+                    true => self.stop_loading(),
+                    false => self.start(source, true),
+                }
+            }
             let export = egui::Button::new("Export CSV...");
             if ui.add_enabled(!self.view.is_empty(), export).clicked() {
                 self.export();
             }
-            if let Some(source) = &self.source {
-                ui.add(egui::Label::new(RichText::new(source.name()).strong()).truncate());
-            }
+            ui.add(egui::Label::new(RichText::new(&self.title).strong()).truncate());
         });
         ui.horizontal(|ui| {
             ui.label("Search");
@@ -537,7 +592,10 @@ impl App {
             ui.add(search.desired_width(260.0).hint_text("Text in message, provider, user"));
             ui.toggle_value(&mut self.regex, ".*").on_hover_text("Regular expression");
             ui.separator();
-            ui.label("Filter").on_hover_text(query::HELP);
+            let button = ui.button("Filter ▼").on_hover_text("Ready-made and saved filters");
+            egui::Popup::from_toggle_button_response(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.filter_list(ui));
             let width = (ui.available_width() - 160.0).max(200.0);
             let filter = TextEdit::singleline(&mut self.query).desired_width(width);
             ui.add(filter.hint_text("id:4624,4625 level:error -provider:veeam after:2h"));
@@ -558,6 +616,72 @@ impl App {
                 }
                 ui.colored_label(ui.visuals().error_fg_color, error);
             });
+        }
+    }
+
+    fn filter_list(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(340.0);
+        let entry = |ui: &mut egui::Ui, name: &str, query: &str| {
+            ui.add(egui::Button::new(name).frame(false)).on_hover_text(query).clicked()
+        };
+        let mut picked = None;
+        let mut change = None;
+        ui.horizontal(|ui| {
+            let name = TextEdit::singleline(&mut self.save_name).desired_width(200.0);
+            ui.add(name.hint_text("Name for this filter"));
+            let ready = !self.save_name.trim().is_empty()
+                && !self.query.trim().is_empty()
+                && self.query_error.is_none();
+            let save = ui.add_enabled(ready, egui::Button::new("Save"));
+            if save.on_disabled_hover_text("Type a filter and a name first").clicked() {
+                change = Some((std::mem::take(&mut self.save_name), Some(self.query.clone())));
+            }
+            if ui.button("Clear filter").clicked() {
+                picked = Some(("", String::new()));
+            }
+        });
+        egui::ScrollArea::vertical().max_height(480.0).min_scrolled_height(480.0).show(ui, |ui| {
+            if !self.saved.is_empty() {
+                ui.separator();
+                ui.strong("Saved");
+            }
+            for (name, query) in &self.saved {
+                ui.horizontal(|ui| {
+                    if ui.small_button("✖").on_hover_text("Delete this filter").clicked() {
+                        change = Some((name.clone(), None));
+                    }
+                    if entry(ui, name, query) {
+                        picked = Some(("", query.clone()));
+                    }
+                });
+            }
+            let mut log = None;
+            for f in filters::BUILT_IN {
+                if log != Some(f.log) {
+                    log = Some(f.log);
+                    ui.separator();
+                    ui.strong(if f.log.is_empty() { "Any log" } else { f.log });
+                }
+                if entry(ui, f.name, f.query) {
+                    picked = Some((f.log, f.query.to_owned()));
+                }
+            }
+        });
+        if let Some((name, query)) = change {
+            self.set_saved(filters::change(&name, query.as_deref()));
+        }
+        if let Some((log, query)) = picked {
+            self.query = query;
+            ui.close();
+            // A file may hold any log, so it stays open.
+            let elsewhere = match &self.source {
+                Some(Source::Channel { name, .. }) => !name.eq_ignore_ascii_case(log),
+                Some(Source::File(_)) => false,
+                None => true,
+            };
+            if elsewhere && !log.is_empty() {
+                self.open_channel(log.to_owned());
+            }
         }
     }
 
@@ -704,10 +828,16 @@ impl App {
         ui.horizontal(|ui| {
             let (shown, total) = (group(self.view.len()), group(self.total));
             ui.label(format!("{shown} of {total} events match"));
-            if let Some(loading) = &self.loading {
+            if self.loading.as_ref().is_some_and(|l| l.live) {
+                ui.colored_label(tint(0.38, ui.visuals()), "● Live");
+                ui.weak(format!("checking every {} s", load::WATCH_INTERVAL.as_secs()));
+                if ui.button("Stop").clicked() {
+                    self.stop_loading();
+                }
+            } else if let Some(loading) = &self.loading {
                 ui.add(egui::ProgressBar::new(loading.progress).desired_width(200.0));
                 if ui.button("Cancel").clicked() {
-                    loading.cancel.store(true, Relaxed);
+                    self.stop_loading();
                 }
             } else if self.job.is_some() {
                 ui.spinner();
@@ -755,7 +885,8 @@ impl App {
                 }
             }
         });
-        table.body(|body| {
+        table.body(|mut body| {
+            let body_clip = body.ui_mut().clip_rect();
             body.rows(ROW_HEIGHT, view.len(), |mut table_row| {
                 let position = table_row.index();
                 let reference = view[position];
@@ -765,17 +896,35 @@ impl App {
                 for (col, ..) in COLUMNS {
                     let (_, cell) = table_row.col(|ui| {
                         let text_color = ui.visuals().text_color();
+                        if self.selected != Some(reference)
+                            && let Some(color) = row_color(row.level, ui.visuals())
+                        {
+                            // Cells do not touch, so paint over half of each gap.
+                            let area = ui.max_rect().expand2(ui.spacing().item_spacing * 0.5);
+                            let painter = ui.painter().with_clip_rect(area.intersect(body_clip));
+                            painter.rect_filled(area, 0.0, color);
+                        }
                         match col {
-                            Col::Time => ui.add(label(format_time(row.time))),
+                            Col::Time => {
+                                let color = ui.visuals().weak_text_color().lerp_to_gamma(text_color, 0.5);
+                                ui.add(label(RichText::new(format_time(row.time)).color(color)))
+                            }
                             Col::Level => {
                                 let color = level_color(row.level, ui.visuals());
                                 let name = LEVELS[row.level as usize];
                                 ui.add(label(RichText::new(name).color(color)))
                             }
-                            Col::Id => ui.add(label(row.id.to_string())),
+                            Col::Id => {
+                                let color = tint(0.52, ui.visuals());
+                                ui.add(label(RichText::new(row.id.to_string()).color(color)))
+                            }
                             Col::Text(field) => {
                                 let text = s.text(i, field);
-                                ui.add(label(highlight(text, &highlights, text_color)))
+                                let color = match field {
+                                    Field::Provider => name_color(text, ui.visuals()),
+                                    _ => text_color,
+                                };
+                                ui.add(label(highlight(text, &highlights, color)))
                             }
                             Col::Message => {
                                 let text = summary(&s.message(i), &highlights);
@@ -972,9 +1121,34 @@ fn level_color(level: u8, visuals: &egui::Visuals) -> Color32 {
     match level {
         1 | 2 | 7 => visuals.error_fg_color,
         3 => visuals.warn_fg_color,
+        4 => tint(0.58, visuals),
         5 => visuals.weak_text_color(),
+        6 => tint(0.38, visuals),
         _ => visuals.text_color(),
     }
+}
+
+/// The background of rows that deserve attention.
+fn row_color(level: u8, visuals: &egui::Visuals) -> Option<Color32> {
+    let strength = match level {
+        1 => 0.28,
+        2 | 7 => 0.14,
+        3 => 0.08,
+        _ => return None,
+    };
+    Some(level_color(level, visuals).gamma_multiply(strength))
+}
+
+/// A readable text color of the given hue, from 0 to 1.
+fn tint(hue: f32, visuals: &egui::Visuals) -> Color32 {
+    let (saturation, value) = if visuals.dark_mode { (0.42, 0.92) } else { (0.95, 0.5) };
+    egui::ecolor::Hsva::new(hue, saturation, value, 1.0).into()
+}
+
+/// The same name always gets the same color. Red and orange stay reserved for levels.
+fn name_color(name: &str, visuals: &egui::Visuals) -> Color32 {
+    let hash = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    tint(0.2 + (hash % 12) as f32 / 12.0 * 0.65, visuals)
 }
 
 /// A message on one line, cut to what a row can show. If the first match is further in, the

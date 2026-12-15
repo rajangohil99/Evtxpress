@@ -60,7 +60,19 @@ Example: `id:4624,4625 level:failure user:bob -id:4634 after:2h`
   `before:`.
 - If a term is wrong, an error appears and the last valid filter stays active.
 
+**Filter ▼** lists ready-made filters, such as failed sign-ins, lockouts, service crashes and
+unexpected reboots. If a filter belongs to another log, LogView opens that log on the same
+computer. An open file stays open. To keep your own filter, type it, open the list, name it and
+click **Save**. Saved filters are in `%APPDATA%\LogView\filters.txt`. The ready-made ones are in
+`src/filters.rs`.
+
 Keys: Ctrl+F search, Ctrl+O open, F5 reload, arrows, Page Up/Down, Home and End.
+
+## Live view
+
+Open a live log, then click **Live view**. The table empties and shows only events that arrive
+from then on, checked every 3 seconds. Search, filters and export work as usual. **Stop** keeps
+the events on screen, and **Reload** brings back the whole log.
 
 ## Export
 
@@ -75,7 +87,7 @@ run as a formula gets a leading apostrophe.
 - If this computer lacks the provider that wrote an event, LogView asks the connected server.
   If that fails too, you see the event data instead.
 - Rows stay in memory in compact form. The XML is read when you select an event.
-- A live log is a snapshot. Press F5 to read new events.
+- A live log is a snapshot unless Live view is on. Press F5 to read it again.
 - To show user names, Windows looks up account IDs. On a domain computer it may ask a domain
   controller.
 
@@ -97,5 +109,6 @@ server, also set the variables named above `measure` in `src/load.rs`.
 | `src/load.rs` | reads files and live logs, loads one event's details |
 | `src/event.rs` | compact rows, XML to row, message templates |
 | `src/query.rs` | filter language |
+| `src/filters.rs` | ready-made and saved filters |
 | `src/winevt.rs` | Windows Event Log API, all the unsafe code |
 | `src/csv.rs` | export |
