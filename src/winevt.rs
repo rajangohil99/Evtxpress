@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, GetLastError, LocalFree,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, GetLastError, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::LookupAccountSidW;
@@ -156,6 +156,16 @@ pub fn query(
     })
 }
 
+/// Moves the cursor to the `n`th event after the bookmarked one. False if there is none.
+pub fn seek(query: &Handle, bookmark: &Handle, n: usize) -> Result<bool> {
+    let flags = EvtSeekRelativeToBookmark | EvtSeekStrict;
+    match check(unsafe { EvtSeek(query.0, n as i64, bookmark.0, 0, flags) }) {
+        Ok(()) => Ok(true),
+        Err(ERROR_NOT_FOUND) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Remembers where in its log `event` is.
 pub fn bookmark(event: &Handle) -> Result<Handle> {
     let bookmark = handle(unsafe { EvtCreateBookmark(null()) })?;
@@ -189,11 +199,6 @@ pub fn next(query: &Handle, batch: usize) -> Result<Vec<Handle>> {
         Err(ERROR_NO_MORE_ITEMS) => Ok(Vec::new()),
         Err(e) => Err(e),
     }
-}
-
-/// Moves the cursor to the `n`th event of the result set.
-pub fn seek(query: &Handle, n: i64) -> Result<()> {
-    check(unsafe { EvtSeek(query.0, n, 0, 0, EvtSeekRelativeToFirst | EvtSeekStrict) })
 }
 
 pub fn render_xml(event: &Handle) -> Result<String> {

@@ -16,6 +16,10 @@ const HEADER: u64 = 4096;
 const CHUNK: u64 = 65536;
 /// File chunks per segment, about 1 MB of log.
 const CHUNKS_PER_SEGMENT: u64 = 16;
+/// Threads that read one channel. A server got no faster with more than four.
+const READERS: usize = 4;
+/// Events that a reader of a channel takes at a time.
+const BLOCK: usize = 4096;
 
 #[derive(Clone)]
 pub enum Source {
@@ -298,52 +302,71 @@ fn load_channel(
 ) -> Result<usize, String> {
     let remote = server.map(|s| &**s);
     let fail = |code| explain(remote, &format!("the {name} log"), code);
-    let total = winevt::record_count(remote, name).unwrap_or(0).max(1);
     // The computer that holds the log does this filtering, so old events never travel.
     let xpath = hours.map(|h| {
         let ms = h as u64 * 3_600_000;
         format!("*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]")
     });
-    let query = winevt::query(remote, name, xpath.as_deref(), false).map_err(fail)?;
-    // Larger batches mean fewer round trips to a server.
-    let (mut batch, mut read, bad) =
-        (if remote.is_some() { 256 } else { 64 }, 0, AtomicU64::new(0));
-    // How many events to take before showing them. A slow link should show some soon.
-    let block = if remote.is_some() { 1024 } else { 4096 };
-    loop {
-        let mut events = Vec::new();
-        let mut end = false;
-        while events.len() < block && !cancel.load(Relaxed) {
-            match winevt::next(&query, batch) {
-                Ok(more) if more.is_empty() => {
-                    end = true;
-                    break;
+    let open = || winevt::query(remote, name, xpath.as_deref(), false);
+    let Some(newest) = open().and_then(|q| winevt::next(&q, 1)).map_err(fail)?.pop() else {
+        return Ok(0);
+    };
+    // All readers count from this event, so new events do not shift their positions.
+    let start = winevt::bookmark(&newest).map_err(fail)?;
+    let (total, read, bad) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (next_block, end) = (AtomicU64::new(0), AtomicBool::new(false));
+
+    let read_blocks = || -> winevt::Result<()> {
+        let query = open()?;
+        // Larger batches mean fewer round trips to a server, but the first rows should be quick.
+        let (mut batch, max_batch) = (64, if remote.is_some() { 256 } else { 64 });
+        while !end.load(Relaxed) {
+            let mut at = next_block.fetch_add(1, Relaxed) as usize * BLOCK;
+            let block_end = at + BLOCK;
+            let mut found = winevt::seek(&query, &start, at)?;
+            while found && at < block_end && !cancel.load(Relaxed) {
+                let events = match winevt::next(&query, batch.min(block_end - at)) {
+                    Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
+                        batch /= 4;
+                        found = winevt::seek(&query, &start, at)?;
+                        continue;
+                    }
+                    events => events?,
+                };
+                found = !events.is_empty();
+                at += events.len();
+                batch = if batch == 64 { max_batch } else { batch };
+                let mut builder = Builder::new(server.cloned());
+                for event in &events {
+                    match winevt::render_xml(event) {
+                        Ok(xml) => builder.push(&xml, 0),
+                        Err(_) => builder.bad += 1,
+                    }
                 }
-                Ok(more) => events.extend(more),
-                Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
-                    batch /= 4;
-                    winevt::seek(&query, (read + events.len()) as i64).map_err(fail)?;
-                }
-                Err(code) => return Err(fail(code)),
+                bad.fetch_add(builder.bad as u64, Relaxed);
+                let read = read.fetch_add(events.len() as u64, Relaxed) + events.len() as u64;
+                let progress = match total.load(Relaxed) {
+                    0 => 0.0,
+                    total => (read as f32 / total as f32).min(1.0),
+                };
+                send(builder, tx, progress, wake);
+            }
+            if !found || cancel.load(Relaxed) {
+                end.store(true, Relaxed);
             }
         }
-        read += events.len();
-        let progress = (read as f32 / total as f32).min(1.0);
-        events.par_chunks(512).for_each(|part| {
-            let mut builder = Builder::new(server.cloned());
-            for event in part {
-                match winevt::render_xml(event) {
-                    Ok(xml) => builder.push(&xml, 0),
-                    Err(_) => builder.bad += 1,
-                }
-            }
-            bad.fetch_add(builder.bad as u64, Relaxed);
-            send(builder, tx, progress, wake);
-        });
-        if end || cancel.load(Relaxed) {
-            return Ok(bad.into_inner() as usize);
-        }
-    }
+        Ok(())
+    };
+    let result = std::thread::scope(|scope| {
+        // A busy server can take seconds to answer this, so the events do not wait for it.
+        scope.spawn(|| total.store(winevt::record_count(remote, name).unwrap_or(0), Relaxed));
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| scope.spawn(|| read_blocks().inspect_err(|_| end.store(true, Relaxed))))
+            .collect();
+        readers.into_iter().map(|r| r.join().unwrap()).collect::<winevt::Result<()>>()
+    });
+    result.map_err(fail)?;
+    Ok(bad.into_inner() as usize)
 }
 
 /// What the detail pane loads on demand for the selected event.
@@ -499,10 +522,31 @@ mod tests {
             let logs = crate::list_channels(server.as_deref()).unwrap().len();
             println!("{logs} logs listed in {:.2?}", start.elapsed());
         }
+        let (tx, rx) = std::sync::mpsc::channel();
         let start = Instant::now();
-        let (segments, result) = load_all(&source);
+        let loader = source.clone();
+        std::thread::spawn(move || load(&loader, &AtomicBool::new(false), &tx, &|| {}));
+        let (mut segments, mut result, mut first, mut early) = (Vec::new(), Ok(0), None, 0);
+        for msg in rx {
+            match msg {
+                Msg::Segment(s) => {
+                    first.get_or_insert_with(|| start.elapsed());
+                    early += if start.elapsed().as_secs() == 0 { s.rows.len() } else { 0 };
+                    segments.push(s);
+                }
+                Msg::Done(r) => result = r,
+                Msg::Progress(_) => {}
+            }
+        }
         let loaded = start.elapsed();
+        println!("first rows after {first:.2?}, {early} rows within 1 s");
         let rows: usize = segments.iter().map(|s| s.rows.len()).sum();
+        if matches!(source, Source::Channel { .. }) {
+            let ids = segments.iter().flat_map(|s| s.rows.iter().map(|r| r.record_id));
+            let ids: std::collections::HashSet<_> = ids.collect();
+            let (low, high) = (ids.iter().min().unwrap(), ids.iter().max().unwrap());
+            println!("{} distinct record IDs, spanning {}", ids.len(), high - low + 1);
+        }
         let memory: usize = segments.iter().map(Segment::memory).sum();
         println!("{rows} events in {loaded:.2?}, {} MB, bad: {result:?}", memory >> 20);
 
