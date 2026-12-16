@@ -6,6 +6,7 @@ mod event;
 mod filters;
 mod load;
 mod query;
+mod raw;
 mod winevt;
 
 use eframe::egui::{self, Align, Color32, Key, Modifiers, RichText, TextEdit, TextFormat};
@@ -107,6 +108,8 @@ struct Loading {
     cancel: Arc<AtomicBool>,
     progress: f32,
     start: Instant,
+    /// How long it took until all rows were there.
+    took: Option<Duration>,
     /// Waits for new events and ends only when stopped.
     live: bool,
 }
@@ -198,6 +201,17 @@ struct App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop_work();
+        let mut servers: Vec<_> = self.server.take().into_iter().collect();
+        if let Some(Source::Channel { server: Some(server), .. }) = self.source.take() {
+            servers.push(server);
+        }
+        // Without a network this can hang, and then the program should still end.
+        let (done, closed) = channel();
+        thread::spawn(move || {
+            servers.iter().for_each(|s| s.close_share());
+            let _ = done.send(());
+        });
+        let _ = closed.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -272,7 +286,14 @@ impl App {
                 Err(e) => return Some(Note::ConnectFailed(winevt::error_text(e))),
             };
             Some(match list_channels(Some(&server)) {
-                Ok(channels) => Note::Channels(Some(Arc::new(server)), channels),
+                Ok(channels) => {
+                    let server = Arc::new(server);
+                    // Not before the sign-in worked, or a wrong password would count twice
+                    // towards a lockout.
+                    let shared = server.clone();
+                    thread::spawn(move || shared.open_share(&user, &password));
+                    Note::Channels(Some(server), channels)
+                }
                 Err(e) => Note::ConnectFailed(load::explain(Some(&server), "its logs", e)),
             })
         });
@@ -344,6 +365,7 @@ impl App {
             cancel: cancel.clone(),
             progress: 0.0,
             start: Instant::now(),
+            took: None,
             live,
         });
         self.source = Some(source.clone());
@@ -403,7 +425,12 @@ impl App {
                         self.total += s.rows.len();
                         self.segments.push(Arc::new(s));
                     }
-                    Msg::Progress(p) => loading.progress = loading.progress.max(p),
+                    Msg::Progress(p) => {
+                        loading.progress = loading.progress.max(p);
+                        if p >= 1.0 && !loading.cancel.load(Relaxed) {
+                            loading.took = Some(loading.start.elapsed());
+                        }
+                    }
                     Msg::Done(result) => finished = Some(result),
                 }
             }
@@ -411,12 +438,18 @@ impl App {
         if let Some(result) = finished
             && let Some(loading) = self.loading.take()
         {
-            let seconds = loading.start.elapsed().as_secs_f32();
-            let verb = if loading.cancel.load(Relaxed) { "Cancelled after" } else { "Loaded in" };
-            self.status = match loading.live {
-                true => "Live view stopped. Reload shows the whole log again".to_owned(),
-                false => format!("{verb} {seconds:.1} s"),
+            // Rows got their message texts after the filter saw them, so it has to look again.
+            if !self.search.is_empty() || !self.query.is_empty() {
+                self.start_filter(true);
+            }
+            self.status = match loading.took {
+                _ if loading.live => "Live view stopped. Reload shows the whole log again".into(),
+                Some(took) => format!("Loaded in {:.2} s", took.as_secs_f32()),
+                None => format!("Cancelled after {:.2} s", loading.start.elapsed().as_secs_f32()),
             };
+            if loading.took.is_some() && loading.cancel.load(Relaxed) {
+                self.status += ", without some message texts";
+            }
             match result {
                 Ok(0) => {}
                 Ok(bad) => self.status += &format!(", {bad} damaged records or blocks skipped"),
@@ -467,7 +500,7 @@ impl App {
         if self.job.is_none() && self.covered < self.segments.len() {
             // New rows arrive all the time while loading. Take them in a few times a second.
             let wait = Duration::from_millis(200).saturating_sub(self.last_filter.elapsed());
-            if self.loading.is_none() || wait.is_zero() {
+            if self.loading.as_ref().is_none_or(|l| l.took.is_some()) || wait.is_zero() {
                 self.start_filter(false);
             } else {
                 self.ctx.request_repaint_after(wait);
@@ -600,7 +633,10 @@ impl App {
                 }
             }
             let export = egui::Button::new("Export CSV...");
-            if ui.add_enabled(!self.view.is_empty(), export).clicked() {
+            // Until loading ends, rows and message texts can be missing.
+            let ready = live || (self.loading.is_none() && self.job.is_none());
+            let button = ui.add_enabled(ready && !self.view.is_empty(), export);
+            if button.on_disabled_hover_text("There must be events, and loading must end").clicked() {
                 self.export();
             }
             ui.add(egui::Label::new(RichText::new(&self.title).strong()).truncate());
@@ -868,7 +904,9 @@ impl App {
                     self.stop_loading();
                 }
             } else if let Some(loading) = &self.loading {
-                ui.add(egui::ProgressBar::new(loading.progress).desired_width(200.0));
+                let text = if loading.took.is_some() { "Looking up message texts" } else { "" };
+                let bar = egui::ProgressBar::new(loading.progress).desired_width(200.0);
+                ui.add(bar.text(text));
                 if ui.button("Cancel").clicked() {
                     self.stop_loading();
                 }

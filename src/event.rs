@@ -1,7 +1,7 @@
 //! Compact in-memory events. Rows live in immutable segments, so the UI and the filter
 //! threads can read them without locks while the loader keeps adding more.
 
-use crate::winevt;
+use crate::winevt::{self, Server, Template};
 use jiff::{Timestamp, tz::TimeZone};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ pub struct Row {
     channel: u32,
     computer: u32,
     user: u32,
+    /// Index into `Segment::templates`.
     template: u32,
     names: u32,
     /// Where this row's values end in `Segment::data`. They start where the previous row's end.
@@ -59,6 +60,7 @@ pub struct Segment {
     pub rows: Vec<Row>,
     /// Distinct strings of this segment. Index 0 is empty.
     pub strings: Vec<Arc<str>>,
+    pub templates: Vec<Arc<Template>>,
     data: String,
 }
 
@@ -80,15 +82,19 @@ impl Segment {
         names.zip(self.raw_values(row).split(SEP)).filter(|(n, v)| !(n.is_empty() && v.is_empty()))
     }
 
+    fn template(&self, row: usize) -> Option<&str> {
+        self.templates[self.rows[row].template as usize].text()
+    }
+
     pub fn has_template(&self, row: usize) -> bool {
-        self.rows[row].template != 0
+        self.template(row).is_some()
     }
 
     /// Appends the message: the provider's template if known, else the EventData pairs.
     pub fn write_message(&self, row: usize, out: &mut String) {
-        if self.has_template(row) {
+        if let Some(template) = self.template(row) {
             let values: Vec<&str> = self.raw_values(row).split(SEP).collect();
-            expand(&self.strings[self.rows[row].template as usize], &values, out);
+            expand(template, &values, out);
             return;
         }
         for (i, (name, value)) in self.fields(row).enumerate() {
@@ -172,13 +178,16 @@ pub struct Builder {
     templates: HashMap<(u32, u32, u32, u32), u32>,
     /// Records whose XML could not be read.
     pub bad: usize,
+    /// Events before this time are left out and counted in `skipped`.
+    pub after: i64,
+    pub skipped: usize,
     /// Where to ask for message templates that this computer lacks.
-    server: Option<Arc<winevt::Server>>,
+    server: Option<Arc<Server>>,
 }
 
 impl Builder {
-    pub fn new(server: Option<Arc<winevt::Server>>) -> Self {
-        let mut b = Self { server, ..Self::default() };
+    pub fn new(server: Option<Arc<Server>>) -> Self {
+        let mut b = Self { server, after: i64::MIN, ..Self::default() };
         b.intern("");
         b
     }
@@ -218,6 +227,10 @@ impl Builder {
         let attr = |name, attr| child(system, name).and_then(|n| n.attribute(attr)).unwrap_or("");
 
         let time: Timestamp = attr("TimeCreated", "SystemTime").parse().ok()?;
+        if time.as_microsecond() < self.after {
+            self.skipped += 1;
+            return Some(());
+        }
         let id = text("EventID").parse().ok()?;
         let version = text("Version").parse().unwrap_or(0);
         let qualifiers = attr("EventID", "Qualifiers").parse().unwrap_or(0);
@@ -281,8 +294,10 @@ impl Builder {
         let template = match self.templates.get(&key) {
             Some(&t) => t,
             None => {
-                let t = winevt::template(self.server.as_deref(), provider_name, id, version, qualifiers);
-                let t = t.map_or(0, |t| self.intern_arc(t));
+                let server = self.server.as_deref();
+                let t = winevt::template(server, provider_name, id, version, qualifiers);
+                self.segment.templates.push(t);
+                let t = self.segment.templates.len() as u32 - 1;
                 self.templates.insert(key, t);
                 t
             }
@@ -303,6 +318,10 @@ impl Builder {
         };
         self.segment.rows.push(row);
         Some(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.segment.rows.len()
     }
 
     pub fn finish(mut self) -> Segment {

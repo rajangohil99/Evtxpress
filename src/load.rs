@@ -1,25 +1,33 @@
 //! Reads events from .evtx files and live channels on background threads.
 
 use crate::event::{Builder, Segment};
-use crate::winevt::{self, Server};
+use crate::raw;
+use crate::winevt::{self, Server, Template};
 use evtx::{EvtxChunkData, ParserSettings};
+use jiff::Timestamp;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
 
-const HEADER: u64 = 4096;
-const CHUNK: u64 = 65536;
+pub const HEADER: u64 = 4096;
+pub const CHUNK: u64 = 65536;
 /// File chunks per segment, about 1 MB of log.
 const CHUNKS_PER_SEGMENT: u64 = 16;
 /// Threads that read one channel. A server got no faster with more than four.
 const READERS: usize = 4;
+/// Threads that look up message texts.
+const LOOKUPS: usize = 32;
 /// Events that a reader of a channel takes at a time.
 const BLOCK: usize = 4096;
+/// Looking up texts slows the event log API down, so for this long the rows go first.
+const ROWS_FIRST: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub enum Source {
@@ -57,7 +65,7 @@ impl Source {
 
 pub enum Msg {
     Segment(Segment),
-    /// Fraction done, 0 to 1.
+    /// Fraction of the rows that were sent. At 1, only texts of messages are still missing.
     Progress(f32),
     /// The number of unreadable records and chunks, or why loading failed.
     Done(Result<usize, String>),
@@ -65,20 +73,96 @@ pub enum Msg {
 
 /// Loads everything from `source`. `wake` runs after each message.
 pub fn load(source: &Source, cancel: &AtomicBool, tx: &Sender<Msg>, wake: &(dyn Fn() + Sync)) {
-    // A pool of its own, so that filtering does not queue behind parsing. One core stays free
-    // for the window.
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let pool = rayon::ThreadPoolBuilder::new().num_threads((cores - 1).max(1)).build();
-    let result = match pool {
-        Ok(pool) => pool.install(|| match source {
-            Source::File(path) => load_file(path, cancel, tx, wake),
-            Source::Channel { name, server, hours } => {
-                load_channel(name, server.as_ref(), *hours, cancel, tx, wake)
-            }
-        }),
-        Err(e) => Err(format!("Cannot start worker threads: {e}")),
+    let server = match source {
+        Source::Channel { server, .. } => server.as_deref(),
+        Source::File(_) => None,
     };
+    let pool = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        pool.map_err(|e| format!("Cannot start worker threads: {e}"))
+    };
+    let run = || {
+        // These threads mostly wait for Windows, so their number does not depend on the cores.
+        pool(LOOKUPS)?.in_place_scope(|lookups| {
+            let (start, templates) = (Instant::now(), Mutex::default());
+            let out = Output { tx, wake, cancel, server, lookups, start, templates };
+            let result = match source {
+                Source::File(path) => {
+                    // A pool of its own, so that filtering does not queue behind parsing. One core
+                    // stays free for the window.
+                    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+                    pool((cores - 1).max(1))?.install(|| load_file(path, &out))
+                }
+                Source::Channel { name, server, hours } => {
+                    load_channel(name, server.as_ref(), *hours, &out)
+                }
+            };
+            out.look_up_templates();
+            let _ = tx.send(Msg::Progress(1.0));
+            wake();
+            result
+        })
+    };
+    let result = run();
     let _ = tx.send(Msg::Done(result));
+    wake();
+}
+
+/// Where the loaders deliver events.
+pub struct Output<'a, 'scope> {
+    tx: &'a Sender<Msg>,
+    wake: &'scope (dyn Fn() + Sync),
+    cancel: &'scope AtomicBool,
+    server: Option<&'scope Server>,
+    /// Runs the lookups of message texts, so that rows do not wait for them.
+    lookups: &'a rayon::Scope<'scope>,
+    start: Instant,
+    /// The templates that came up so far, and those of them that still need a lookup.
+    templates: Mutex<(HashSet<usize>, Vec<Arc<Template>>)>,
+}
+
+impl Output<'_, '_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+
+    pub fn send(&self, builder: Builder, progress: f32) {
+        let segment = builder.finish();
+        {
+            let (seen, waiting) = &mut *self.templates.lock().unwrap();
+            let new = segment.templates.iter().filter(|t| !t.is_looked_up());
+            waiting.extend(new.filter(|t| seen.insert(Arc::as_ptr(t) as usize)).cloned());
+        }
+        post(segment, progress, self.tx, self.wake);
+        if self.start.elapsed() > ROWS_FIRST {
+            self.look_up_templates();
+        }
+    }
+
+    fn look_up_templates(&self) {
+        let mut new = std::mem::take(&mut self.templates.lock().unwrap().1);
+        let (server, cancel, wake) = (self.server, self.cancel, self.wake);
+        new.sort_by(|a, b| a.provider().cmp(b.provider()));
+        // Lookups in one provider wait for each other, so they share a task.
+        for group in new.chunk_by(|a, b| a.provider() == b.provider()) {
+            let group = group.to_vec();
+            self.lookups.spawn(move |_| {
+                for template in group {
+                    if !cancel.load(Relaxed) {
+                        template.look_up(server);
+                        wake();
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn post(segment: Segment, progress: f32, tx: &Sender<Msg>, wake: &(dyn Fn() + Sync)) {
+    if !segment.rows.is_empty() {
+        let _ = tx.send(Msg::Segment(segment));
+    }
+    let _ = tx.send(Msg::Progress(progress));
     wake();
 }
 
@@ -150,28 +234,19 @@ fn read_after(
         let Some(newest) = events.last() else { break };
         *last = Some(winevt::bookmark(newest)?);
         let mut builder = Builder::new(server.cloned());
-        for event in &events {
-            match winevt::render_xml(event) {
-                Ok(xml) => builder.push(&xml, 0),
-                Err(_) => builder.bad += 1,
-            }
-        }
+        events.iter().for_each(|e| add_event(&mut builder, e));
         bad += builder.bad;
-        send(builder, tx, 0.0, wake);
+        let segment = builder.finish();
+        for template in &segment.templates {
+            template.look_up(server.map(|s| &**s));
+        }
+        post(segment, 0.0, tx, wake);
     }
     Ok(bad)
 }
 
-fn send(builder: Builder, tx: &Sender<Msg>, progress: f32, wake: &(dyn Fn() + Sync)) {
-    let segment = builder.finish();
-    if !segment.rows.is_empty() {
-        let _ = tx.send(Msg::Segment(segment));
-    }
-    let _ = tx.send(Msg::Progress(progress));
-    wake();
-}
-
-fn open_evtx(path: &Path) -> Result<(File, u64), String> {
+/// Opens a log file and counts its chunks.
+pub fn open_evtx(path: &Path) -> Result<(File, u64), String> {
     let read = || -> io::Result<(File, u64, [u8; 8])> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
@@ -193,7 +268,7 @@ fn open_evtx(path: &Path) -> Result<(File, u64), String> {
 }
 
 /// Fills `buf` from `offset`. Returns how much the file had.
-fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
         match file.seek_read(&mut buf[done..], offset + done as u64)? {
@@ -206,7 +281,7 @@ fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Calls `f(record_id, xml)` for each record of a chunk until it returns false.
 /// Returns how many errors it met.
-fn read_chunk(file: &File, chunk: u64, mut f: impl FnMut(u64, &str) -> bool) -> usize {
+fn read_chunk(file: &File, chunk: u64, f: impl FnMut(u64, &str) -> bool) -> usize {
     // A file that was cut off ends in a partial chunk. Zeros read as free space.
     let mut data = vec![0; CHUNK as usize];
     if read_at(file, HEADER + chunk * CHUNK, &mut data).is_err() {
@@ -215,9 +290,14 @@ fn read_chunk(file: &File, chunk: u64, mut f: impl FnMut(u64, &str) -> bool) -> 
     if data[..8].iter().all(|&b| b == 0) {
         return 0; // never used
     }
-    let Ok(mut data) = EvtxChunkData::new(data, false) else {
-        return 1;
-    };
+    match EvtxChunkData::new(data, false) {
+        Ok(mut data) => read_records(&mut data, f),
+        Err(_) => 1,
+    }
+}
+
+/// The same for a chunk in memory.
+pub fn read_records(data: &mut EvtxChunkData, mut f: impl FnMut(u64, &str) -> bool) -> usize {
     let Ok(mut records) = data.parse(Arc::new(ParserSettings::new().indent(false))) else {
         return 1;
     };
@@ -235,16 +315,11 @@ fn read_chunk(file: &File, chunk: u64, mut f: impl FnMut(u64, &str) -> bool) -> 
     bad
 }
 
-fn load_file(
-    path: &Path,
-    cancel: &AtomicBool,
-    tx: &Sender<Msg>,
-    wake: &(dyn Fn() + Sync),
-) -> Result<usize, String> {
+fn load_file(path: &Path, out: &Output) -> Result<usize, String> {
     let (file, chunks) = open_evtx(path)?;
     let (done, bad) = (AtomicU64::new(0), AtomicU64::new(0));
     (0..chunks.div_ceil(CHUNKS_PER_SEGMENT)).into_par_iter().for_each(|group| {
-        if cancel.load(Relaxed) {
+        if out.cancelled() {
             return;
         }
         let first = group * CHUNKS_PER_SEGMENT;
@@ -259,7 +334,7 @@ fn load_file(
         }
         bad.fetch_add((errors + builder.bad) as u64, Relaxed);
         let done = done.fetch_add(last - first, Relaxed) + last - first;
-        send(builder, tx, done as f32 / chunks as f32, wake);
+        out.send(builder, done as f32 / chunks as f32);
     });
     Ok(bad.into_inner() as usize)
 }
@@ -292,43 +367,148 @@ pub fn explain(server: Option<&Server>, what: &str, code: u32) -> String {
     }
 }
 
+fn add_event(builder: &mut Builder, event: &winevt::Handle) {
+    match winevt::render_xml(event) {
+        Ok(xml) => builder.push(&xml, 0),
+        Err(_) => builder.bad += 1,
+    }
+}
+
 fn load_channel(
     name: &str,
     server: Option<&Arc<Server>>,
     hours: Option<u32>,
-    cancel: &AtomicBool,
-    tx: &Sender<Msg>,
-    wake: &(dyn Fn() + Sync),
+    out: &Output,
 ) -> Result<usize, String> {
     let remote = server.map(|s| &**s);
     let fail = |code| explain(remote, &format!("the {name} log"), code);
-    // The computer that holds the log does this filtering, so old events never travel.
-    let xpath = hours.map(|h| {
-        let ms = h as u64 * 3_600_000;
-        format!("*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]")
-    });
-    let open = || winevt::query(remote, name, xpath.as_deref(), false);
-    let Some(newest) = open().and_then(|q| winevt::next(&q, 1)).map_err(fail)?.pop() else {
-        return Ok(0);
+    let after = hours.map(|h| Timestamp::from_second(Timestamp::now().as_second() - h as i64 * 3600));
+    let after = after.and_then(|t| t.ok());
+    let builder = || {
+        let mut builder = Builder::new(server.cloned());
+        builder.after = after.map_or(i64::MIN, |t| t.as_microsecond());
+        builder
     };
-    // All readers count from this event, so new events do not shift their positions.
-    let start = winevt::bookmark(&newest).map_err(fail)?;
+    // With this, the computer that holds the log leaves old events out, so they never travel.
+    let xpath = after.map(|t| format!("*[System[TimeCreated[@SystemTime >= '{t}']]]"));
+    let xpath = xpath.as_deref();
+
+    let (newest, start, sent, mut bad, file) = std::thread::scope(|scope| {
+        let file = scope.spawn(|| raw::open(remote, name));
+        let newest = newest_events(remote, name)?;
+        let mut first = builder();
+        let mut start = None;
+        for (i, event) in newest.iter().enumerate() {
+            let skipped = first.skipped;
+            add_event(&mut first, event);
+            if first.skipped == skipped {
+                start.get_or_insert(i);
+            }
+        }
+        let (sent, bad) = (newest.len() - first.skipped, first.bad);
+        out.send(first, 0.0);
+        Ok((newest, start, sent, bad, file.join().unwrap()))
+    })
+    .map_err(fail)?;
+    let Some(last) = newest.last() else { return Ok(0) };
+
+    if let Some(file) = file
+        && let Ok(before) = winevt::record_number(last)
+        && let Some((missing, errors)) = file.read(before, &builder, out)
+    {
+        bad += errors;
+        for numbers in missing {
+            bad += read_numbers(name, remote, xpath, numbers, &builder, out).map_err(fail)?;
+        }
+        return Ok(bad);
+    }
+    // All readers count from the newest event that is recent enough, so new events do not shift
+    // their positions.
+    let start = match start {
+        Some(i) => winevt::bookmark(&newest[i]),
+        None => match winevt::query(remote, name, xpath, false).and_then(|q| winevt::next(&q, 1)) {
+            Ok(events) if events.is_empty() => return Ok(bad),
+            events => events.and_then(|e| winevt::bookmark(&e[0])),
+        },
+    };
+    let start = start.map_err(fail)?;
+    Ok(bad + read_channel(name, remote, xpath, (&start, sent), &builder, out).map_err(fail)?)
+}
+
+/// The 64 newest events, or fewer if they are large.
+fn newest_events(server: Option<&Server>, name: &str) -> winevt::Result<Vec<winevt::Handle>> {
+    let mut batch = 64;
+    loop {
+        match winevt::next(&winevt::query(server, name, None, false)?, batch) {
+            Err(winevt::BATCH_TOO_LARGE) if batch > 1 => batch /= 4,
+            events => return events,
+        }
+    }
+}
+
+/// Sends the events with these record numbers.
+fn read_numbers(
+    name: &str,
+    server: Option<&Server>,
+    xpath: Option<&str>,
+    numbers: Range<u64>,
+    builder: &(dyn Fn() -> Builder + Sync),
+    out: &Output,
+) -> winevt::Result<usize> {
+    let query = winevt::query(server, name, xpath, false)?;
+    let (mut batch, mut bad, mut end) = (64, 0, numbers.end);
+    winevt::seek_near(&query, &winevt::bookmark_at(name, end)?)?;
+    while end > numbers.start && !out.cancelled() {
+        let events = match winevt::next(&query, batch) {
+            Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
+                batch /= 4;
+                winevt::seek_near(&query, &winevt::bookmark_at(name, end)?)?;
+                continue;
+            }
+            events => events?,
+        };
+        if events.is_empty() {
+            break;
+        }
+        let mut found = builder();
+        for event in &events {
+            let number = winevt::record_number(event)?;
+            if numbers.contains(&number) && number < end {
+                add_event(&mut found, event);
+            }
+            end = end.min(number);
+        }
+        bad += found.bad;
+        out.send(found, 0.99);
+    }
+    Ok(bad)
+}
+
+/// Sends the events through the API, from the `sent`th after `start` on.
+fn read_channel(
+    name: &str,
+    server: Option<&Server>,
+    xpath: Option<&str>,
+    (start, sent): (&winevt::Handle, usize),
+    builder: &(dyn Fn() -> Builder + Sync),
+    out: &Output,
+) -> winevt::Result<usize> {
     let (total, read, bad) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let (next_block, end) = (AtomicU64::new(0), AtomicBool::new(false));
 
     let read_blocks = || -> winevt::Result<()> {
-        let query = open()?;
+        let query = winevt::query(server, name, xpath, false)?;
         // Larger batches mean fewer round trips to a server, but the first rows should be quick.
-        let (mut batch, max_batch) = (64, if remote.is_some() { 256 } else { 64 });
+        let (mut batch, max_batch) = (64, if server.is_some() { 256 } else { 64 });
         while !end.load(Relaxed) {
-            let mut at = next_block.fetch_add(1, Relaxed) as usize * BLOCK;
+            let mut at = sent + next_block.fetch_add(1, Relaxed) as usize * BLOCK;
             let block_end = at + BLOCK;
-            let mut found = winevt::seek(&query, &start, at)?;
-            while found && at < block_end && !cancel.load(Relaxed) {
+            let mut found = winevt::seek(&query, start, at)?;
+            while found && at < block_end && !out.cancelled() {
                 let events = match winevt::next(&query, batch.min(block_end - at)) {
                     Err(winevt::BATCH_TOO_LARGE) if batch > 1 => {
                         batch /= 4;
-                        found = winevt::seek(&query, &start, at)?;
+                        found = winevt::seek(&query, start, at)?;
                         continue;
                     }
                     events => events?,
@@ -336,36 +516,30 @@ fn load_channel(
                 found = !events.is_empty();
                 at += events.len();
                 batch = if batch == 64 { max_batch } else { batch };
-                let mut builder = Builder::new(server.cloned());
-                for event in &events {
-                    match winevt::render_xml(event) {
-                        Ok(xml) => builder.push(&xml, 0),
-                        Err(_) => builder.bad += 1,
-                    }
-                }
+                let mut builder = builder();
+                events.iter().for_each(|e| add_event(&mut builder, e));
                 bad.fetch_add(builder.bad as u64, Relaxed);
                 let read = read.fetch_add(events.len() as u64, Relaxed) + events.len() as u64;
                 let progress = match total.load(Relaxed) {
                     0 => 0.0,
-                    total => (read as f32 / total as f32).min(1.0),
+                    total => (read as f32 / total as f32).min(0.99),
                 };
-                send(builder, tx, progress, wake);
+                out.send(builder, progress);
             }
-            if !found || cancel.load(Relaxed) {
+            if !found || out.cancelled() {
                 end.store(true, Relaxed);
             }
         }
         Ok(())
     };
-    let result = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         // A busy server can take seconds to answer this, so the events do not wait for it.
-        scope.spawn(|| total.store(winevt::record_count(remote, name).unwrap_or(0), Relaxed));
+        scope.spawn(|| total.store(winevt::record_count(server, name).unwrap_or(0), Relaxed));
         let readers: Vec<_> = (0..READERS)
             .map(|_| scope.spawn(|| read_blocks().inspect_err(|_| end.store(true, Relaxed))))
             .collect();
         readers.into_iter().map(|r| r.join().unwrap()).collect::<winevt::Result<()>>()
-    });
-    result.map_err(fail)?;
+    })?;
     Ok(bad.into_inner() as usize)
 }
 
@@ -474,8 +648,14 @@ mod tests {
             (true, _) => Source::File(name.into()),
             (_, server) if server.is_empty() => Source::local_channel(&name),
             (_, server) => {
-                let server = Server::connect(&server, &var("LOGVIEW_USER"), &var("LOGVIEW_PASSWORD"));
-                let server = Some(Arc::new(server.unwrap()));
+                let (user, password) = (var("LOGVIEW_USER"), var("LOGVIEW_PASSWORD"));
+                let server = Server::connect(&server, &user, &password).unwrap();
+                if var("LOGVIEW_API").is_empty() {
+                    let start = Instant::now();
+                    server.open_share(&user, &password);
+                    println!("admin share: {:.2?}", start.elapsed());
+                }
+                let server = Some(Arc::new(server));
                 Source::Channel { name, server, hours: var("LOGVIEW_HOURS").parse().ok() }
             }
         }
@@ -526,12 +706,13 @@ mod tests {
         let start = Instant::now();
         let loader = source.clone();
         std::thread::spawn(move || load(&loader, &AtomicBool::new(false), &tx, &|| {}));
-        let (mut segments, mut result, mut first, mut early) = (Vec::new(), Ok(0), None, 0);
+        let (mut segments, mut result, mut first) = (Vec::new(), Ok(0), None);
+        let mut last = start.elapsed();
         for msg in rx {
             match msg {
                 Msg::Segment(s) => {
                     first.get_or_insert_with(|| start.elapsed());
-                    early += if start.elapsed().as_secs() == 0 { s.rows.len() } else { 0 };
+                    last = start.elapsed();
                     segments.push(s);
                 }
                 Msg::Done(r) => result = r,
@@ -539,7 +720,7 @@ mod tests {
             }
         }
         let loaded = start.elapsed();
-        println!("first rows after {first:.2?}, {early} rows within 1 s");
+        println!("first rows after {first:.2?}, last rows after {last:.2?}");
         let rows: usize = segments.iter().map(|s| s.rows.len()).sum();
         if matches!(source, Source::Channel { .. }) {
             let ids = segments.iter().flat_map(|s| s.rows.iter().map(|r| r.record_id));
@@ -548,7 +729,7 @@ mod tests {
             println!("{} distinct record IDs, spanning {}", ids.len(), high - low + 1);
         }
         let memory: usize = segments.iter().map(Segment::memory).sum();
-        println!("{rows} events in {loaded:.2?}, {} MB, bad: {result:?}", memory >> 20);
+        println!("{rows} events with messages in {loaded:.2?}, {} MB, bad: {result:?}", memory >> 20);
 
         for text in ["error", "\"zzzz not there\""] {
             let query = crate::query::Query::parse(text).unwrap();

@@ -1,10 +1,14 @@
-//! Thin safe wrappers over the Windows Event Log API. All `unsafe` lives here.
+//! Thin safe wrappers over the Windows Event Log API and file shares. All `unsafe` lives here.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, GetLastError, LocalFree,
+};
+use windows_sys::Win32::NetworkManagement::NetManagement::{
+    NetUseAdd, NetUseDel, USE_INFO_5, USE_NOFORCE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::LookupAccountSidW;
@@ -104,6 +108,8 @@ pub struct Server {
     pub name: String,
     session: Handle,
     cache: Cache,
+    /// Set once the server's log files can be read.
+    share: Mutex<Option<Share>>,
 }
 
 impl Server {
@@ -111,8 +117,7 @@ impl Server {
     /// account that runs this program. Windows connects on first use, so wrong details show
     /// up as errors of later calls.
     pub fn connect(name: &str, user: &str, password: &str) -> Result<Self> {
-        let (domain, account) = user.split_once('\\').unwrap_or(("", user));
-        let domain = if domain == "." { "" } else { domain };
+        let (domain, account) = split_user(user);
         let [mut server, mut account_w, mut domain_w, mut password_w] =
             [name, account, domain, password].map(wide);
         let ptr = |text: &str, buf: &mut Vec<u16>| {
@@ -127,7 +132,60 @@ impl Server {
         };
         let login = (&raw const login).cast();
         let session = handle(unsafe { EvtOpenSession(EvtRpcLogin, login, 0, 0) })?;
-        Ok(Self { name: name.to_owned(), session, cache: Cache::default() })
+        Ok(Self { name: name.to_owned(), session, cache: Cache::default(), share: Mutex::default() })
+    }
+
+    /// Connects to the server's admin share, where its log files are. Reading those is many
+    /// times faster than the event log API. Without access to the share, loading uses the API.
+    /// An unreachable share can take a long time to fail.
+    pub fn open_share(&self, user: &str, password: &str) {
+        let share = Share::connect(&format!(r"\\{}\ADMIN$", self.name), user, password);
+        *self.share.lock().unwrap() = share;
+    }
+
+    /// Ends the connection to the share. Windows would keep it after this program has ended, and
+    /// other programs could use it. Can take minutes if the network is down.
+    pub fn close_share(&self) {
+        let share = self.share.lock().unwrap().take();
+        drop(share);
+    }
+}
+
+/// Splits `DOMAIN\user`. The domain is empty for `user@domain` and `.\user`.
+fn split_user(user: &str) -> (&str, &str) {
+    let (domain, account) = user.split_once('\\').unwrap_or(("", user));
+    (if domain == "." { "" } else { domain }, account)
+}
+
+/// A connection to a file share of a server. Dropping it closes the connection.
+struct Share(Vec<u16>);
+
+impl Share {
+    fn connect(path: &str, user: &str, password: &str) -> Option<Self> {
+        let (domain, account) = split_user(user);
+        let [mut path, mut account_w, mut domain_w, mut password_w] =
+            [path, account, domain, password].map(wide);
+        // Asks for compression, as `net use /requestcompression:yes` does. Logs shrink to a
+        // fifth. The block is a tag, its own size as a u16, and a switch at byte 8. The Windows
+        // headers describe it, windows-sys does not.
+        let mut compress = *b"ComP\x10\0\0\0\x01\0\0\0\0\0\0\0";
+        let mut info = USE_INFO_5::default();
+        info.ui4_ui3.ui3_ui2.ui2_remote = path.as_mut_ptr();
+        if !account.is_empty() {
+            info.ui4_ui3.ui3_ui2.ui2_username = account_w.as_mut_ptr();
+            info.ui4_ui3.ui3_ui2.ui2_domainname = domain_w.as_mut_ptr();
+            info.ui4_ui3.ui3_ui2.ui2_password = password_w.as_mut_ptr();
+        }
+        info.ui5_use_options_length = compress.len() as u32;
+        info.ui5_use_options = compress.as_mut_ptr();
+        let error = unsafe { NetUseAdd(null(), 5, (&raw const info).cast(), null_mut()) };
+        (error == 0).then_some(Self(path))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        unsafe { NetUseDel(null(), self.0.as_ptr(), USE_NOFORCE) };
     }
 }
 
@@ -166,11 +224,34 @@ pub fn seek(query: &Handle, bookmark: &Handle, n: usize) -> Result<bool> {
     }
 }
 
+/// Moves the cursor to the bookmarked event, or close to it if that event is gone.
+pub fn seek_near(query: &Handle, bookmark: &Handle) -> Result<()> {
+    check(unsafe { EvtSeek(query.0, 0, bookmark.0, 0, EvtSeekRelativeToBookmark) })
+}
+
 /// Remembers where in its log `event` is.
 pub fn bookmark(event: &Handle) -> Result<Handle> {
     let bookmark = handle(unsafe { EvtCreateBookmark(null()) })?;
     check(unsafe { EvtUpdateBookmark(bookmark.0, event.0) })?;
     Ok(bookmark)
+}
+
+/// A bookmark for the event with this record number.
+pub fn bookmark_at(channel: &str, number: u64) -> Result<Handle> {
+    let channel = channel.replace('&', "&amp;").replace('\'', "&apos;").replace('<', "&lt;");
+    let xml = format!(
+        "<BookmarkList><Bookmark Channel='{channel}' RecordId='{number}' IsCurrent='true'/>\
+         </BookmarkList>"
+    );
+    handle(unsafe { EvtCreateBookmark(wide(&xml).as_ptr()) })
+}
+
+/// The event's number in the log it was read from. For a forwarded event, the EventRecordID in
+/// its XML is its number on the computer that sent it.
+pub fn record_number(event: &Handle) -> Result<u64> {
+    let xml = render(&bookmark(event)?, EvtRenderBookmark)?;
+    let number = xml.split_once("RecordId='").and_then(|(_, rest)| rest.split('\'').next());
+    number.and_then(|n| n.parse().ok()).ok_or(ERROR_NOT_FOUND)
 }
 
 /// Opens a query over the events after `bookmark`, oldest first. No bookmark means all events.
@@ -202,10 +283,14 @@ pub fn next(query: &Handle, batch: usize) -> Result<Vec<Handle>> {
 }
 
 pub fn render_xml(event: &Handle) -> Result<String> {
+    render(event, EvtRenderEventXml)
+}
+
+fn render(item: &Handle, what: EVT_RENDER_FLAGS) -> Result<String> {
     read_wide(|size, buf, used| unsafe {
         let mut props = 0;
         // This call counts bytes, the others count characters.
-        let ok = EvtRender(0, event.0, EvtRenderEventXml, size * 2, buf.cast(), used, &mut props);
+        let ok = EvtRender(0, item.0, what, size * 2, buf.cast(), used, &mut props);
         *used = (*used).div_ceil(2);
         ok
     })
@@ -227,6 +312,49 @@ pub fn record_count(server: Option<&Server>, channel: &str) -> Result<u64> {
     let size = size_of::<EVT_VARIANT>() as u32;
     check(unsafe { EvtGetLogInfo(log.0, EvtLogNumberOfLogRecords, size, &mut value, &mut used) })?;
     Ok(unsafe { value.Anonymous.UInt64Val })
+}
+
+/// Where the file of a live log can be read. `None` if it is out of reach.
+pub fn log_file(server: Option<&Server>, channel: &str) -> Option<PathBuf> {
+    if server.is_some_and(|s| s.share.lock().unwrap().is_none()) {
+        return None;
+    }
+    let channel = wide(channel);
+    let config = handle(unsafe { EvtOpenChannelConfig(session(server), channel.as_ptr(), 0) }).ok()?;
+    // The path's characters follow the first value.
+    let mut buf = [EVT_VARIANT::default(); 64];
+    let path = unsafe {
+        let (size, property) = (size_of_val(&buf) as u32, EvtChannelLoggingConfigLogFilePath);
+        let mut used = 0;
+        check(EvtGetChannelConfigProperty(config.0, property, 0, size, buf.as_mut_ptr(), &mut used))
+            .ok()?;
+        if buf[0].Type != EvtVarTypeString as u32 {
+            return None;
+        }
+        let text = buf[0].Anonymous.StringVal;
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    };
+    let windows = match server {
+        Some(server) => format!(r"\\{}\ADMIN$", server.name),
+        None => std::env::var("SystemRoot").ok()?,
+    };
+    place_log(&path, &windows, server.is_some())
+}
+
+/// Turns a log's configured path into one that this computer can open.
+fn place_log(path: &str, windows: &str, remote: bool) -> Option<PathBuf> {
+    const ROOT: &str = r"%SystemRoot%\";
+    match path.split_at_checked(ROOT.len()) {
+        // Not `join`, which would let a server name a file on yet another computer.
+        Some((root, rest)) if root.eq_ignore_ascii_case(ROOT) => {
+            Some(format!(r"{windows}\{rest}").into())
+        }
+        // ponytail: a server's logs that were moved to another drive use the slower API. Connect
+        // to that drive's share too if this matters.
+        _ if remote || path.contains('%') => None,
+        _ => Some(path.into()),
+    }
 }
 
 /// A provider's metadata plus the message IDs of its manifest events.
@@ -306,60 +434,82 @@ impl Provider {
 
 type TemplateKey = (String, u32, u32, u32);
 
+/// The message template of one kind of event. Finding its text can take Windows many
+/// milliseconds, so rows hold on to this and the text arrives later.
+pub struct Template {
+    /// Provider, event ID, version and qualifiers.
+    key: TemplateKey,
+    text: OnceLock<Option<Box<str>>>,
+}
+
+impl Template {
+    pub fn provider(&self) -> &str {
+        &self.key.0
+    }
+
+    /// `None` if there is no text, or none yet.
+    pub fn text(&self) -> Option<&str> {
+        self.text.get()?.as_deref()
+    }
+
+    pub fn is_looked_up(&self) -> bool {
+        self.text.get().is_some()
+    }
+
+    /// Finds the text. This computer is asked first because it is much faster, then the server
+    /// that the event came from.
+    pub fn look_up(&self, server: Option<&Server>) {
+        self.text.get_or_init(|| {
+            let (name, id, version, qualifiers) = &self.key;
+            let ask = |cache: &Cache, server: Option<&Server>| {
+                let provider = cache.provider(server, name);
+                provider.get()?.as_ref()?.template(server.is_some(), *id, *version, *qualifiers)
+            };
+            let text = ask(&LOCAL, None).or_else(|| server.and_then(|s| ask(&s.cache, Some(s))));
+            text.map(Into::into)
+        });
+    }
+}
+
 /// What one computer knows about event providers.
 #[derive(Default)]
 struct Cache {
-    providers: Mutex<HashMap<String, Option<Arc<Provider>>>>,
-    templates: Mutex<HashMap<TemplateKey, Option<Arc<str>>>>,
+    providers: Mutex<HashMap<String, Arc<OnceLock<Option<Provider>>>>>,
+    templates: Mutex<HashMap<TemplateKey, Arc<Template>>>,
 }
 
 impl Cache {
-    fn provider(&self, server: Option<&Server>, name: &str) -> Option<Arc<Provider>> {
-        let mut cache = self.providers.lock().unwrap();
-        if let Some(p) = cache.get(name) {
-            return p.clone();
-        }
-        let p = Provider::open(server, name).map(Arc::new);
-        cache.insert(name.to_owned(), p.clone());
-        p
-    }
-
-    fn template(&self, server: Option<&Server>, key: TemplateKey) -> Option<Arc<str>> {
-        if let Some(t) = self.templates.lock().unwrap().get(&key) {
-            return t.clone();
-        }
-        let t: Option<Arc<str>> = self
-            .provider(server, &key.0)
-            .and_then(|p| p.template(server.is_some(), key.1, key.2, key.3))
-            .map(Into::into);
-        self.templates.lock().unwrap().insert(key, t.clone());
-        t
+    fn provider(&self, server: Option<&Server>, name: &str) -> Arc<OnceLock<Option<Provider>>> {
+        // Opening one takes a while, so others must not have to wait for it.
+        let slot = self.providers.lock().unwrap().entry(name.to_owned()).or_default().clone();
+        slot.get_or_init(|| Provider::open(server, name));
+        slot
     }
 }
 
 static LOCAL: LazyLock<Cache> = LazyLock::new(Cache::default);
 
-/// The message template of an event. This computer is asked first because it is much faster,
-/// then the server that the event came from.
+/// The template of an event, at once. Its text may still have to be looked up.
 pub fn template(
     server: Option<&Server>,
     name: &str,
     id: u32,
     version: u32,
     qualifiers: u32,
-) -> Option<Arc<str>> {
+) -> Arc<Template> {
+    let cache = server.map_or(&*LOCAL, |s| &s.cache);
     let key = (name.to_owned(), id, version, qualifiers);
-    LOCAL
-        .template(None, key.clone())
-        .or_else(|| server.and_then(|s| s.cache.template(Some(s), key)))
+    let mut templates = cache.templates.lock().unwrap();
+    let new = || Arc::new(Template { key: key.clone(), text: OnceLock::new() });
+    templates.entry(key.clone()).or_insert_with(new).clone()
 }
 
 /// The message exactly as Event Viewer shows it.
 pub fn format_event(server: Option<&Server>, event: &Handle, provider: &str) -> Option<String> {
-    let local = LOCAL.provider(None, provider).and_then(|p| p.format_event(event));
-    local.or_else(|| {
-        server.and_then(|s| s.cache.provider(Some(s), provider)?.format_event(event))
-    })
+    let ask = |cache: &Cache, server: Option<&Server>| {
+        cache.provider(server, provider).get()?.as_ref()?.format_event(event)
+    };
+    ask(&LOCAL, None).or_else(|| server.and_then(|s| ask(&s.cache, Some(s))))
 }
 
 static ACCOUNTS: Mutex<Option<HashMap<String, Arc<str>>>> = Mutex::new(None);
@@ -399,11 +549,24 @@ fn lookup_sid(sid: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::quote_arg;
+    use super::*;
 
     #[test]
     fn quotes_arguments() {
         assert_eq!(quote_arg("Security"), r#""Security""#);
         assert_eq!(quote_arg(r#"a:="b c" "C:\x\" d\"#), r#""a:=\"b c\" \"C:\x\\\" d\\""#);
+    }
+
+    #[test]
+    fn places_log_files() {
+        let standard = r"%systemroot%\System32\Winevt\Logs\System.evtx";
+        let share = r"\\srv1\ADMIN$";
+        let want = r"\\srv1\ADMIN$\System32\Winevt\Logs\System.evtx";
+        assert_eq!(place_log(standard, share, true), Some(want.into()));
+        assert_eq!(place_log(r"D:\Logs\System.evtx", share, true), None);
+        let elsewhere = place_log(r"%SystemRoot%\\\srv2\x\a.evtx", share, true).unwrap();
+        assert!(elsewhere.to_str().unwrap().starts_with(r"\\srv1\ADMIN$\"));
+        let moved = r"D:\Logs\System.evtx";
+        assert_eq!(place_log(moved, r"C:\Windows", false), Some(moved.into()));
     }
 }
