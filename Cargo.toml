@@ -3,6 +3,7 @@ name = "logview"
 version = "0.1.0"
 edition = "2024"
 description = "Fast native viewer for Windows event logs"
+license = "0BSD"
 
 [dependencies]
 eframe = "0.38.1"

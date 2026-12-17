@@ -127,3 +127,8 @@ server, also set the variables named above `measure` in `src/load.rs`. `LOGVIEW_
 | `src/filters.rs` | ready-made and saved filters |
 | `src/winevt.rs` | Windows Event Log API and `ADMIN$` connection, all the unsafe code |
 | `src/csv.rs` | export |
+
+## License
+
+[0BSD](LICENSE): use, change, sell or share it for anything, with no conditions. The libraries it
+is built with keep their own licenses.
