@@ -7,6 +7,8 @@
 **A fast, free, open source Windows Event Viewer alternative, written in Rust.**<br>
 Open `.evtx` files, live logs and remote servers. Search all of it as you type.
 
+**[⬇️ Download for Windows](https://github.com/rajangohil99/Evtxpress/releases/latest)**
+
 ![License: 0BSD](https://img.shields.io/badge/license-0BSD-brightgreen)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange)
@@ -64,6 +66,14 @@ itself was not timed. [Measure your own logs](#tests).</sub>
 
 ## 🚀 Get started
 
+1. Download the zip from the [latest release](https://github.com/rajangohil99/Evtxpress/releases/latest) and unzip it.
+2. Start `evtxpress.exe`.
+
+Windows SmartScreen may warn you, because the program is not signed. The release page lists the
+zip's SHA-256 hash, so you can check your download.
+
+### Build it yourself
+
 You need [Rust](https://rustup.rs) and a linker. The author builds with the
 `stable-x86_64-pc-windows-gnu` toolchain and MinGW-w64. The default MSVC toolchain with Visual
 Studio Build Tools is untested.
@@ -74,6 +84,8 @@ cd evtxpress
 cargo build --release
 .\target\release\evtxpress.exe
 ```
+
+### Start it
 
 Start it alone, or with a file or log name and a filter:
 
