@@ -63,7 +63,7 @@ pub type Saved = Vec<(String, String)>;
 
 fn path() -> io::Result<PathBuf> {
     let folder = std::env::var_os("APPDATA").ok_or(io::Error::other("APPDATA is not set"))?;
-    Ok(PathBuf::from(folder).join("LogView").join("filters.txt"))
+    Ok(PathBuf::from(folder).join("Evtxpress").join("filters.txt"))
 }
 
 pub fn read() -> io::Result<Saved> {

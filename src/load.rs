@@ -256,7 +256,7 @@ pub fn open_evtx(path: &Path) -> Result<(File, u64), String> {
     };
     let (file, len, magic) = read().map_err(|e| {
         let hint = match e.kind() {
-            io::ErrorKind::PermissionDenied => " Run LogView as administrator, or copy the file.",
+            io::ErrorKind::PermissionDenied => " Run Evtxpress as administrator, or copy the file.",
             _ => "",
         };
         format!("Cannot open {}: {e}.{hint}", path.display())
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn rejects_files_that_are_not_logs() {
-        let path = std::env::temp_dir().join(format!("logview-{}.evtx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("evtxpress-{}.evtx", std::process::id()));
         std::fs::write(&path, "hello, not a log").unwrap();
         let (segments, result) = load_all(&Source::File(path.clone()));
         std::fs::remove_file(path).unwrap();
@@ -642,21 +642,21 @@ mod tests {
     }
 
     fn chosen_source() -> Source {
-        let name = std::env::var("LOGVIEW_LOG").expect("set LOGVIEW_LOG");
+        let name = std::env::var("EVTXPRESS_LOG").expect("set EVTXPRESS_LOG");
         let var = |name| std::env::var(name).unwrap_or_default();
-        match (name.ends_with(".evtx"), var("LOGVIEW_SERVER")) {
+        match (name.ends_with(".evtx"), var("EVTXPRESS_SERVER")) {
             (true, _) => Source::File(name.into()),
             (_, server) if server.is_empty() => Source::local_channel(&name),
             (_, server) => {
-                let (user, password) = (var("LOGVIEW_USER"), var("LOGVIEW_PASSWORD"));
+                let (user, password) = (var("EVTXPRESS_USER"), var("EVTXPRESS_PASSWORD"));
                 let server = Server::connect(&server, &user, &password).unwrap();
-                if var("LOGVIEW_API").is_empty() {
+                if var("EVTXPRESS_API").is_empty() {
                     let start = Instant::now();
                     server.open_share(&user, &password);
                     println!("admin share: {:.2?}", start.elapsed());
                 }
                 let server = Some(Arc::new(server));
-                Source::Channel { name, server, hours: var("LOGVIEW_HOURS").parse().ok() }
+                Source::Channel { name, server, hours: var("EVTXPRESS_HOURS").parse().ok() }
             }
         }
     }
@@ -691,8 +691,9 @@ mod tests {
         assert!(ids.windows(2).all(|w| w[0] < w[1]), "out of order or repeated");
     }
 
-    /// Run by hand: LOGVIEW_LOG=<file or channel> cargo test --release -- --ignored --nocapture
-    /// For a server, also set LOGVIEW_SERVER, LOGVIEW_USER, LOGVIEW_PASSWORD and LOGVIEW_HOURS.
+    /// Run by hand: EVTXPRESS_LOG=<file or channel> cargo test --release -- --ignored --nocapture
+    /// For a server, also set EVTXPRESS_SERVER, EVTXPRESS_USER, EVTXPRESS_PASSWORD and
+    /// EVTXPRESS_HOURS.
     #[test]
     #[ignore]
     fn measure() {

@@ -60,7 +60,7 @@ mod tests {
         let mut b = Builder::new(None);
         b.push(&xml("2026-12-01T10:00:00Z", 1, 2, "=evil()", &[("", "line1\nline2")]), 0);
         b.push(&xml("2026-12-01T10:00:00Z", 2, 2, "P", &[]), 0);
-        let path = std::env::temp_dir().join(format!("logview-{}.csv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("evtxpress-{}.csv", std::process::id()));
         export(&path, &[Arc::new(b.finish())], &[(0, 0)]).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();

@@ -1132,6 +1132,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "evtxpress"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui_extras",
+ "evtx",
+ "jiff 1.1.1",
+ "rayon",
+ "regex",
+ "rfd",
+ "roxmltree",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1990,21 +2005,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "logview"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui_extras",
- "evtx",
- "jiff 1.1.1",
- "rayon",
- "regex",
- "rfd",
- "roxmltree",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "memchr"

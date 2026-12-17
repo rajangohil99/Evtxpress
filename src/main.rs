@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 const ROW_HEIGHT: f32 = 20.0;
 
-/// Usage: logview [file or log name] [filter]
+/// Usage: evtxpress [file or log name] [filter]
 fn main() -> eframe::Result {
     let filter = std::env::args_os().nth(2);
     let source = std::env::args_os().nth(1).map(|arg| {
@@ -42,7 +42,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "LogView",
+        "Evtxpress",
         options,
         Box::new(|cc| {
             // Without a graphics card, filling a panel takes 0.1 s. `clear_color` is free.
@@ -355,7 +355,7 @@ impl App {
             }
             _ => source.name(),
         };
-        let title = format!("{} - LogView", self.title);
+        let title = format!("{} - Evtxpress", self.title);
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
 
         let (tx, rx) = channel();
